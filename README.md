@@ -21,9 +21,18 @@
 
 ## Sidebar Preview
 
-| Light Mode · Live Monitor, Preview Stage & Banana 3 Regions | Dark Mode · Multi-Take Storyboard (`Online Preview` vs `Downloaded`) |
-| :---: | :---: |
-| <img src="docs/images/studio-light.png" alt="Flow Studio Light Stage" width="360" /> | <img src="docs/images/storyboard-dark.png" alt="Flow Studio Dark Storyboard" width="360" /> |
+<div align="center">
+
+**Light Mode · Live Director Banner, Flow Credits, Working Glow & Production Pipeline**
+<img src="docs/images/director-light.png" alt="Flow Studio Live Director Banner & Pipeline" width="820" />
+
+**Light Mode · Online Preview Stage & Nano Banana 3 Visual Region Editing (Real Flow Generation)**
+<img src="docs/images/stage-banana3-light.png" alt="Flow Studio Preview Stage & Nano Banana 3 Regions" width="820" />
+
+**Dark Mode · Multi-Take Storyboard Gallery (`Online Preview` vs `Downloaded`)**
+<img src="docs/images/storyboard-dark.png" alt="Flow Studio Dark Storyboard Gallery" width="820" />
+
+</div>
 
 ---
 

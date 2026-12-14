@@ -21,9 +21,18 @@
 
 ## 侧边栏实景预览
 
-| 亮色模式 · 实时监工流光、审片舞台与香蕉 3 选区标注 | 暗色模式 · 分镜多版本画廊（区分在线预览与已下载） |
-| :---: | :---: |
-| <img src="docs/images/studio-light.png" alt="Flow Studio 亮色审片舞台" width="360" /> | <img src="docs/images/storyboard-dark.png" alt="Flow Studio 暗色分镜画廊" width="360" /> |
+<div align="center">
+
+**亮色模式 · 实时监工横幅、Flow 积分、动态流光边框与 5 阶段流水线**
+<img src="docs/images/director-light.png" alt="Flow Studio 实时监工与制作流水线" width="820" />
+
+**亮色模式 · 在线审片舞台与香蕉 3（Nano Banana 3）物体选区局部改图（真实 Flow 生图）**
+<img src="docs/images/stage-banana3-light.png" alt="Flow Studio 在线审片舞台与香蕉 3 选区标注" width="820" />
+
+**暗色模式 · 双列分镜故事板与多版本画廊（区分在线预览与已下载）**
+<img src="docs/images/storyboard-dark.png" alt="Flow Studio 暗色分镜故事板" width="820" />
+
+</div>
 
 ---
 
