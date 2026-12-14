@@ -10,7 +10,7 @@
   - 仅当用户在看板点击「确认可用并下载到本地」或明确确认采用后，再把原文件正式下载到工作区并调用 `flow_mark_downloaded` 升级为 `downloaded`。
 - **全过程走 `flow-studio` MCP 同步看板（强制触发条件）**：
   - **只要用户要求使用 Google Flow 做图、改图、生视频、定妆或分镜创作**（哪怕只是生成 1 张单图、配图或演示素材），**必须全程走 `flow-studio` MCP 工具链路**，严禁绕过 MCP 仅用内置 `browser` 子代理静默操作而不向看板汇报。
-  - 动手前必须先调用 `flow_project_create`（或复用当前激活项目）与 `flow_open_studio` 唤起并刷新右侧 Flow Studio 看板。
+  - 动手前必须先调用 `flow_project_create`（传入当前会话 `conversationId` 以便按会话持久化隔离历史任务，或复用当前激活项目）与 `flow_open_studio` 唤起并刷新右侧 Flow Studio 看板。
   - 开始生成、切换阶段、切换模型（例如 `Flow Web · Nano Banana 3`、`Flow Web · Veo 3.1`、`本地 FFmpeg/Remotion`）、完成或重抽某个镜头时，必须同步调用 `flow_step_update` 和 `flow_shot_update`（并先以 `remote_preview` 调用 `flow_register_asset` 推送在线预览）。
   - 每次在 `flow.google` 页面看到可见剩余积分数字时，顺手调用 `flow_record_credits` 落盘快照，并在看板中随时提供独立核对入口。
 - **响应香蕉 3 选区回传**：

@@ -1,6 +1,7 @@
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
@@ -16,6 +17,40 @@ export const FLOW_STAGES = [
   { id: 'editing', label: '剪辑配音' },
   { id: 'export', label: '成片导出' },
 ];
+
+export function detectActiveConversationId() {
+  if (process.env.FLOW_STUDIO_CONVERSATION_ID?.trim()) {
+    return process.env.FLOW_STUDIO_CONVERSATION_ID.trim();
+  }
+  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+    ? resolve(process.env.ANTIGRAVITY_APP_DATA_DIR.trim())
+    : join(homedir(), '.gemini', 'antigravity');
+  const brainDir = join(appDataDir, 'brain');
+  if (!existsSync(brainDir)) return 'default';
+
+  let latestId = '';
+  let latestMtime = -1;
+  try {
+    for (const ent of readdirSync(brainDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      const convDir = join(brainDir, ent.name);
+      const transcript = join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
+      let mtime = -1;
+      try {
+        mtime = existsSync(transcript) ? statSync(transcript).mtimeMs : statSync(convDir).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (mtime > latestMtime) {
+        latestMtime = mtime;
+        latestId = ent.name;
+      }
+    }
+  } catch {
+    return 'default';
+  }
+  return latestId || 'default';
+}
 
 export function resolveDataDir(argv = process.argv) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -90,41 +125,44 @@ export class FlowStateStore {
 
   _load() {
     const base = createDefaultState();
-    // 切换会话或重启服务时回到干净初始态：仅恢复账号级 Flow 积分快照，不载入历史会话项目
+    let loaded = base;
+    if (existsSync(this.stateFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
+        loaded = { ...base, ...raw };
+      } catch {
+        loaded = base;
+      }
+    }
     const sharedCredits = resolveCreditsSnapshotPath();
     if (existsSync(sharedCredits)) {
       try {
         const snap = JSON.parse(readFileSync(sharedCredits, 'utf-8'));
-        if (snap && typeof snap === 'object') {
-          base.credits = {
-            ...base.credits,
-            available: Boolean(snap.available),
-            remaining: snap.remaining ?? null,
-            total: snap.total ?? null,
-            usedThisCycle: snap.usedThisCycle ?? 0,
-            resetDate: snap.resetDate ?? null,
-            observedAt: snap.observedAt ?? null,
-            source: snap.source ?? null,
-            note: snap.note ?? null,
-            recentEntries: Array.isArray(snap.recentEntries) ? snap.recentEntries : [],
-          };
-          return base;
+        if (snap && typeof snap === 'object' && snap.available) {
+          const localTime = loaded.credits?.observedAt ? Date.parse(loaded.credits.observedAt) : 0;
+          const sharedTime = snap.observedAt ? Date.parse(snap.observedAt) : 0;
+          if (!loaded.credits?.available || sharedTime >= localTime) {
+            loaded.credits = {
+              ...loaded.credits,
+              available: Boolean(snap.available),
+              remaining: snap.remaining ?? loaded.credits.remaining ?? null,
+              total: snap.total ?? loaded.credits.total ?? null,
+              usedThisCycle: snap.usedThisCycle ?? loaded.credits.usedThisCycle ?? 0,
+              resetDate: snap.resetDate ?? loaded.credits.resetDate ?? null,
+              observedAt: snap.observedAt ?? loaded.credits.observedAt ?? null,
+              source: snap.source ?? loaded.credits.source ?? null,
+              note: snap.note ?? loaded.credits.note ?? null,
+              recentEntries: Array.isArray(snap.recentEntries)
+                ? snap.recentEntries
+                : loaded.credits.recentEntries || [],
+            };
+          }
         }
       } catch {
-        // 忽略损坏的积分快照，回退检查本地 state.json
+        // 忽略损坏的共享积分快照
       }
     }
-    if (existsSync(this.stateFile)) {
-      try {
-        const raw = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
-        if (raw?.credits && typeof raw.credits === 'object') {
-          base.credits = { ...base.credits, ...raw.credits };
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return base;
+    return loaded;
   }
 
   save() {
@@ -163,16 +201,34 @@ export class FlowStateStore {
     return entry;
   }
 
-  getActiveProject(projectId = null) {
-    const targetId = projectId || this.state.activeProjectId;
-    if (!targetId) return (this.state.projects || [])[0] || null;
-    return (this.state.projects || []).find((p) => p.id === targetId) || null;
+  getActiveProject(projectId = null, conversationId = null) {
+    const all = this.state.projects || [];
+    if (projectId) {
+      return all.find((p) => p.id === projectId) || null;
+    }
+    const targetConvId = (conversationId && String(conversationId).trim()) || detectActiveConversationId();
+    const convProjects = all.filter((p) => (p.conversationId || 'legacy') === targetConvId);
+    if (this.state.activeProjectId) {
+      const hit = convProjects.find((p) => p.id === this.state.activeProjectId);
+      if (hit) return hit;
+    }
+    return convProjects[0] || null;
   }
 
-  createProject({ title, theme, aspectRatio = '16:9', targetDurationSec = 30, engine = 'flow_web', outputDir = '' }) {
+  createProject({
+    title,
+    theme,
+    aspectRatio = '16:9',
+    targetDurationSec = 30,
+    engine = 'flow_web',
+    outputDir = '',
+    conversationId = '',
+  }) {
     const id = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const convId = (conversationId && String(conversationId).trim()) || detectActiveConversationId();
     const project = {
       id,
+      conversationId: convId,
       title,
       theme: theme || title,
       aspectRatio,
@@ -467,7 +523,7 @@ export class FlowStateStore {
     return null;
   }
 
-  importLocalFiles({ filePaths = [], title = '', assetType = '' }) {
+  importLocalFiles({ filePaths = [], title = '', assetType = '', projectId = null, conversationId = '' }) {
     const cleanPaths = (Array.isArray(filePaths) ? filePaths : [filePaths])
       .map((p) => String(p || '').trim())
       .filter(Boolean);
@@ -475,12 +531,16 @@ export class FlowStateStore {
       return { error: '未提供任何有效文件路径。' };
     }
 
-    let proj = this.getActiveProject();
+    const targetConvId = (conversationId && String(conversationId).trim()) || detectActiveConversationId();
+    let proj = projectId
+      ? this.getActiveProject(projectId, targetConvId)
+      : this.getActiveProject(null, targetConvId);
     if (!proj) {
       proj = this.createProject({
         title: '本地审片与修图',
         theme: '工作区本地图片/视频导入与局部修改',
         engine: 'flow_web',
+        conversationId: targetConvId,
       });
     }
 
@@ -625,33 +685,36 @@ export class FlowStateStore {
     return this.state.credits;
   }
 
-  getDashboardSnapshot(projectId = null, allowedProjectIds = null) {
+  getDashboardSnapshot(projectId = null, options = {}) {
+    const opts = typeof options === 'object' && options !== null ? options : {};
+    const targetConvId =
+      (opts.conversationId && String(opts.conversationId).trim()) || detectActiveConversationId();
+    const initialClean = Boolean(opts.initialClean);
+
     const allProjects = this.state.projects || [];
-    const hasAllowList = Array.isArray(allowedProjectIds);
-    const allowSet = hasAllowList ? new Set(allowedProjectIds) : null;
-    const scopedProjects = hasAllowList
-      ? allProjects.filter((p) => allowSet.has(p.id))
-      : allProjects;
+    const convProjects = allProjects.filter((p) => (p.conversationId || 'legacy') === targetConvId);
 
     let activeProject = null;
-    if (hasAllowList) {
-      if (projectId && allowSet.has(projectId)) {
-        activeProject = scopedProjects.find((p) => p.id === projectId) || null;
-      } else {
-        activeProject =
-          scopedProjects.find((p) => p.id === this.state.activeProjectId) ||
-          scopedProjects[0] ||
-          null;
-      }
-    } else {
-      activeProject = this.getActiveProject(projectId);
+    if (projectId) {
+      activeProject =
+        convProjects.find((p) => p.id === projectId) ||
+        allProjects.find((p) => p.id === projectId) ||
+        null;
+    } else if (!initialClean) {
+      activeProject =
+        (this.state.activeProjectId &&
+          convProjects.find((p) => p.id === this.state.activeProjectId)) ||
+        convProjects[0] ||
+        null;
     }
 
     return {
+      conversationId: targetConvId,
       activeProjectId: activeProject?.id || null,
       activeProject,
-      projects: scopedProjects.map((p) => ({
+      projects: convProjects.map((p) => ({
         id: p.id,
+        conversationId: p.conversationId || targetConvId,
         title: p.title,
         aspectRatio: p.aspectRatio,
         engine: p.engine,
@@ -662,7 +725,7 @@ export class FlowStateStore {
         updatedAt: p.updatedAt,
       })),
       credits: this.state.credits,
-      logs: hasAllowList && scopedProjects.length === 0 ? [] : (this.state.logs || []).slice(0, 40),
+      logs: activeProject ? (this.state.logs || []).slice(0, 40) : [],
       stages: FLOW_STAGES,
     };
   }

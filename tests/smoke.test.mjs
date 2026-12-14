@@ -27,6 +27,7 @@ test('flow-studio MCP server end-to-end smoke test', async () => {
     env: {
       ...process.env,
       FLOW_CREDITS_PATH: creditsSnap,
+      FLOW_STUDIO_CONVERSATION_ID: 'conv-A',
     },
   });
   const client = new Client({ name: 'test-client', version: '1.0.0' }, { capabilities: {} });
@@ -142,29 +143,64 @@ test('flow-studio MCP server end-to-end smoke test', async () => {
     assert.equal(updatedAsset.filePath, sampleImg);
     assert.equal(markRes.structuredContent.activeProject.shots[0].status, 'approved');
 
-    // 会话隔离测试：空 allowedProjectIds 仅保留积分并回到干净初始状态；指定本项目 ID 仅返回本会话项目
+    // 会话持久化隔离测试：
+    // 1) 同一会话以 initialClean 打开：主视图回到初始态 (activeProject=null)，但保留本会话右上角历史任务列表
     await client.callTool({
       name: 'flow_record_credits',
       arguments: { remaining: 9740, source: 'browser_observed' },
     });
     const cleanInitRes = await client.callTool({
       name: 'app_get_state',
-      arguments: { allowedProjectIds: [] },
+      arguments: { conversationId: 'conv-A', initialClean: true },
     });
     assert.equal(cleanInitRes.structuredContent.activeProject, null);
-    assert.equal(cleanInitRes.structuredContent.projects.length, 0);
     assert.equal(cleanInitRes.structuredContent.logs.length, 0);
     assert.equal(cleanInitRes.structuredContent.credits.remaining, 9740);
+    assert.ok(cleanInitRes.structuredContent.projects.some((p) => p.id === projId));
 
-    const scopedRes = await client.callTool({
+    // 2) 切换到新会话 conv-B：完全隔离，不展示 conv-A 的历史任务
+    const convBRes = await client.callTool({
       name: 'app_get_state',
-      arguments: { allowedProjectIds: [projId] },
+      arguments: { conversationId: 'conv-B', initialClean: true },
     });
-    assert.equal(scopedRes.structuredContent.projects.length, 1);
-    assert.equal(scopedRes.structuredContent.activeProject.id, projId);
+    assert.equal(convBRes.structuredContent.activeProject, null);
+    assert.equal(convBRes.structuredContent.projects.length, 0);
+
+    // 3) 选择某历史任务后再切回初始态
+    const selRes = await client.callTool({
+      name: 'app_select_project',
+      arguments: { projectId: projId, conversationId: 'conv-A' },
+    });
+    assert.equal(selRes.structuredContent.activeProject.id, projId);
+    const backInitRes = await client.callTool({
+      name: 'app_select_project',
+      arguments: { projectId: '', conversationId: 'conv-A' },
+    });
+    assert.equal(backInitRes.structuredContent.activeProject, null);
+    assert.ok(backInitRes.structuredContent.projects.some((p) => p.id === projId));
+
+    // 4) 重启 MCP 服务后，conv-A 的持久化历史任务依然可选
+    await client.close();
+    const transport2 = new StdioClientTransport({
+      command: 'node',
+      args: [join(ROOT, 'dist', 'server.cjs'), `--data-dir=${dataDir}`],
+      env: {
+        ...process.env,
+        FLOW_CREDITS_PATH: creditsSnap,
+        FLOW_STUDIO_CONVERSATION_ID: 'conv-A',
+      },
+    });
+    const client2 = new Client({ name: 'test-client-2', version: '1.0.0' }, { capabilities: {} });
+    await client2.connect(transport2);
+    const persistedRes = await client2.callTool({
+      name: 'app_get_state',
+      arguments: { initialClean: true },
+    });
+    assert.equal(persistedRes.structuredContent.activeProject, null);
+    assert.ok(persistedRes.structuredContent.projects.some((p) => p.id === projId));
 
     // UI 资源校验
-    const readRes = await client.readResource({ uri: 'ui://flow-studio/app.html' });
+    const readRes = await client2.readResource({ uri: 'ui://flow-studio/app.html' });
     const item = readRes.contents?.[0];
     assert.equal(item.mimeType, 'text/html;profile=mcp-app');
     assert.ok(!item.text.includes('Quota Monitor'));
@@ -172,8 +208,9 @@ test('flow-studio MCP server end-to-end smoke test', async () => {
     assert.ok(item.text.includes('确认可用并下载到本地'));
     assert.ok(item.text.includes('live-top-corner'));
     assert.ok(Buffer.byteLength(item.text, 'utf-8') < 1024 * 1024);
+    await client2.close();
   } finally {
-    await client.close();
+    try { await client.close(); } catch {}
     rmSync(workDir, { recursive: true, force: true });
   }
 });

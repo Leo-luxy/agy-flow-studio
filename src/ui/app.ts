@@ -63,6 +63,7 @@ interface ProjectData {
 }
 
 interface DashboardState {
+  conversationId?: string;
   activeProjectId?: string | null;
   activeProject?: ProjectData | null;
   projects?: Array<{
@@ -107,7 +108,8 @@ const CREDITS_CHECK_PROMPT =
 const app = new App({ name: 'Flow Studio', version: '1.2.0' }, {});
 
 let state: DashboardState = {};
-const sessionProjectIds = new Set<string>();
+let currentConversationId = '';
+let hasOpenedProjectInView = false;
 let busy = '';
 let errorMsg = '';
 let infoNotice = '';
@@ -222,38 +224,42 @@ function applyPayload(sc: any): void {
   if (!sc || typeof sc !== 'object') return;
   if (sc.canceled) return;
   const dash = sc.dashboard || sc;
-  const isExplicit = Boolean(sc.explicitProject || dash.explicitProject);
-  const isScopedRefresh = Boolean(sc.scopedRefresh || dash.scopedRefresh);
-
-  if (isExplicit && dash.activeProject?.id) {
-    sessionProjectIds.add(dash.activeProject.id);
+  if (dash.conversationId) {
+    currentConversationId = dash.conversationId;
   }
 
-  if (isExplicit || isScopedRefresh) {
-    if ('activeProject' in dash || 'projects' in dash || 'credits' in dash) {
-      state = { ...state, ...dash };
-    }
-    if (Array.isArray(dash.projects)) {
-      const aliveIds = new Set((dash.projects as Array<{ id: string }>).map((p) => p.id));
-      for (const id of Array.from(sessionProjectIds)) {
-        if (!aliveIds.has(id)) sessionProjectIds.delete(id);
-      }
-      state.projects = (dash.projects as NonNullable<DashboardState['projects']>).filter((p) =>
-        sessionProjectIds.has(p.id)
-      );
-      if (state.activeProject && !sessionProjectIds.has(state.activeProject.id)) {
-        state.activeProject = null;
-        state.activeProjectId = null;
+  const isExplicit = Boolean(sc.explicitProject || dash.explicitProject);
+  const isSelectedByUser = Boolean(sc.selectedByUser || dash.selectedByUser);
+  const isInitialClean = Boolean(sc.initialClean || dash.initialClean);
+
+  if (isExplicit || isSelectedByUser) {
+    if (isInitialClean) {
+      hasOpenedProjectInView = false;
+      state = {
+        ...state,
+        ...dash,
+        activeProject: null,
+        activeProjectId: null,
+        logs: [],
+      };
+      stageAssetId = '';
+      stageFrameUrl = '';
+      regions = [];
+    } else {
+      hasOpenedProjectInView = Boolean(dash.activeProject);
+      if ('activeProject' in dash || 'projects' in dash || 'credits' in dash) {
+        state = { ...state, ...dash };
       }
     }
   } else {
-    // 切换会话初始打开或仅记录积分时：保持当前会话项目隔离，仅同步账号积分与阶段定义
     state = {
       ...state,
+      ...(dash.conversationId !== undefined ? { conversationId: dash.conversationId } : {}),
+      ...(dash.projects !== undefined ? { projects: dash.projects } : {}),
       ...(dash.credits !== undefined ? { credits: dash.credits } : {}),
       ...(dash.stages !== undefined ? { stages: dash.stages } : {}),
-      ...(sessionProjectIds.size === 0
-        ? { activeProject: null, activeProjectId: null, projects: [], logs: [] }
+      ...(!hasOpenedProjectInView
+        ? { activeProject: null, activeProjectId: null, logs: [] }
         : {}),
     };
   }
@@ -784,15 +790,18 @@ async function submitBananaAnnotation(asset: AssetItem | undefined): Promise<voi
 // ---------- UI 片段渲染 ----------
 
 function renderLiveBanner(proj: ProjectData | null | undefined): string {
-  const projects = (state.projects || []).filter((p) => sessionProjectIds.has(p.id));
+  const projects = state.projects || [];
   const selectHtml =
     projects.length > 0
-      ? `<select id="sel-project" title="切换本会话任务">${projects
-          .map(
-            (p) =>
-              `<option value="${esc(p.id)}" ${p.id === proj?.id ? 'selected' : ''}>${esc(p.title)}</option>`
-          )
-          .join('')}</select>`
+      ? `<select id="sel-project" title="选择本会话历史任务">${
+          `<option value="" ${!proj ? 'selected' : ''}>${proj ? '回到初始态' : `本会话任务 (${projects.length})`}</option>` +
+          projects
+            .map(
+              (p) =>
+                `<option value="${esc(p.id)}" ${p.id === proj?.id ? 'selected' : ''}>${esc(p.title)}</option>`
+            )
+            .join('')
+        }</select>`
       : '';
 
   const ls = proj?.liveStatus;
@@ -1475,8 +1484,8 @@ function bindEvents(proj: ProjectData | null | undefined): void {
 
   document.getElementById('btn-refresh-state')?.addEventListener('click', () => {
     void callTool('app_get_state', {
-      ...(proj ? { projectId: proj.id } : {}),
-      allowedProjectIds: Array.from(sessionProjectIds),
+      ...(hasOpenedProjectInView && proj ? { projectId: proj.id, initialClean: false } : { initialClean: true }),
+      ...(currentConversationId ? { conversationId: currentConversationId } : {}),
     });
   });
   document.getElementById('btn-toggle-credits')?.addEventListener('click', () => {
@@ -1484,7 +1493,10 @@ function bindEvents(proj: ProjectData | null | undefined): void {
     render();
   });
   document.getElementById('btn-pick-files')?.addEventListener('click', () => {
-    void callTool('app_pick_local_files', {});
+    void callTool('app_pick_local_files', {
+      ...(hasOpenedProjectInView && proj ? { projectId: proj.id } : {}),
+      ...(currentConversationId ? { conversationId: currentConversationId } : {}),
+    });
   });
   document.getElementById('btn-toggle-manual-import')?.addEventListener('click', () => {
     showManualImportBar = !showManualImportBar;
@@ -1507,7 +1519,11 @@ function bindEvents(proj: ProjectData | null | undefined): void {
       return;
     }
     showManualImportBar = false;
-    void callTool('app_import_local_file', { filePaths });
+    void callTool('app_import_local_file', {
+      filePaths,
+      ...(hasOpenedProjectInView && proj ? { projectId: proj.id } : {}),
+      ...(currentConversationId ? { conversationId: currentConversationId } : {}),
+    });
   });
 
   document.getElementById('btn-ask-agent-credits')?.addEventListener('click', () => {
@@ -1541,18 +1557,21 @@ function bindEvents(proj: ProjectData | null | undefined): void {
     const args: Record<string, unknown> = { remaining: rem };
     if (totRaw && Number.isFinite(Number(totRaw)) && Number(totRaw) > 0) args.total = Number(totRaw);
     if (resetDate) args.resetDate = resetDate;
+    if (hasOpenedProjectInView && proj) args.projectId = proj.id;
+    if (currentConversationId) args.conversationId = currentConversationId;
     showCreditsPopover = false;
     void callTool('app_update_credits_manual', args);
   });
 
   document.getElementById('sel-project')?.addEventListener('change', (e) => {
     const pid = (e.target as HTMLSelectElement).value;
-    if (pid) {
-      stageAssetId = '';
-      stageFrameUrl = '';
-      regions = [];
-      void callTool('app_select_project', { projectId: pid });
-    }
+    stageAssetId = '';
+    stageFrameUrl = '';
+    regions = [];
+    void callTool('app_select_project', {
+      projectId: pid,
+      ...(currentConversationId ? { conversationId: currentConversationId } : {}),
+    });
   });
 
   document.getElementById('btn-user-resumed')?.addEventListener('click', () => {
@@ -1783,7 +1802,7 @@ app.onhostcontextchanged = (ctx) => {
 async function init(): Promise<void> {
   await app.connect();
   syncHostTheme(app.getHostContext());
-  await callTool('app_get_state', { allowedProjectIds: Array.from(sessionProjectIds) });
+  await callTool('app_get_state', { initialClean: true });
 }
 
 void init();

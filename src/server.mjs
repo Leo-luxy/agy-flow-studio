@@ -99,6 +99,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       description: '在 Antigravity 右侧辅助面板打开或刷新 Flow Studio 视频导演与分镜进度看板。支持空参数调用。',
       inputSchema: {
         projectId: z.string().optional().describe('要切换展示的项目 ID'),
+        conversationId: z.string().optional().describe('可选：当前所属会话 ID'),
       },
       _meta: {
         ui: {
@@ -114,14 +115,19 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         },
       },
     },
-    async ({ projectId } = {}) => {
+    async ({ projectId, conversationId } = {}) => {
       if (projectId) store.selectProject(projectId);
-      const snap = store.getDashboardSnapshot(projectId || null);
+      const initialClean = !projectId;
+      const snap = store.getDashboardSnapshot(projectId || null, {
+        conversationId,
+        initialClean,
+      });
       return {
         content: [{ type: 'text', text: summarizeSnapshot(snap) }],
         structuredContent: {
           ...snap,
           explicitProject: Boolean(projectId && snap.activeProject?.id),
+          initialClean,
         },
       };
     }
@@ -140,6 +146,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         targetDurationSec: z.number().optional().describe('目标成片总时长（秒）'),
         engine: z.enum(['flow_web', 'gemini_api']).optional().describe('执行通道：flow_web（默认官方内置浏览器）或 gemini_api'),
         outputDir: z.string().optional().describe('本地成片与素材输出目录'),
+        conversationId: z.string().optional().describe('可选：当前所属会话 ID'),
       },
       _meta: {
         ui: { resourceUri: APP_URI },
@@ -147,7 +154,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
     },
     async (args) => {
       const project = store.createProject(args);
-      const snap = store.getDashboardSnapshot(project.id);
+      const snap = store.getDashboardSnapshot(project.id, {
+        conversationId: project.conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: `已创建项目「${project.title}」(ID: ${project.id})` }],
         structuredContent: { ...snap, explicitProject: true },
@@ -163,10 +173,14 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       description: '读取当前激活项目或指定项目的分镜列表、已登记素材与实时进度。',
       inputSchema: {
         projectId: z.string().optional().describe('项目 ID，省略时返回当前激活项目'),
+        conversationId: z.string().optional().describe('可选：当前所属会话 ID'),
       },
     },
-    async ({ projectId } = {}) => {
-      const snap = store.getDashboardSnapshot(projectId || null);
+    async ({ projectId, conversationId } = {}) => {
+      const snap = store.getDashboardSnapshot(projectId || null, {
+        conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: summarizeSnapshot(snap) }],
         structuredContent: snap,
@@ -207,7 +221,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       if (!proj) {
         return { isError: true, content: [{ type: 'text', text: '未找到目标项目，请先调用 flow_project_create。' }] };
       }
-      const snap = store.getDashboardSnapshot(proj.id);
+      const snap = store.getDashboardSnapshot(proj.id, {
+        conversationId: proj.conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: `已写入 ${proj.shots.length} 个分镜到「${proj.title}」。` }],
         structuredContent: { ...snap, explicitProject: true },
@@ -242,7 +259,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       if (!proj) {
         return { isError: true, content: [{ type: 'text', text: '未找到目标项目。' }] };
       }
-      const snap = store.getDashboardSnapshot(proj.id);
+      const snap = store.getDashboardSnapshot(proj.id, {
+        conversationId: proj.conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: summarizeSnapshot(snap) }],
         structuredContent: { ...snap, explicitProject: true },
@@ -274,7 +294,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       if (!res) {
         return { isError: true, content: [{ type: 'text', text: `未找到分镜：${shotIdOrOrder}` }] };
       }
-      const snap = store.getDashboardSnapshot(res.project.id);
+      const snap = store.getDashboardSnapshot(res.project.id, {
+        conversationId: res.project.conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: `分镜 #${res.shot.order} 已更新为 ${res.shot.status}` }],
         structuredContent: { ...snap, explicitProject: true },
@@ -319,7 +342,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
           content: [{ type: 'text', text: res?.error || '登记素材失败，未找到项目。' }],
         };
       }
-      const snap = store.getDashboardSnapshot(res.project.id);
+      const snap = store.getDashboardSnapshot(res.project.id, {
+        conversationId: res.project.conversationId,
+        initialClean: false,
+      });
       return {
         content: [
           {
@@ -353,9 +379,13 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       if (!res || res.error) {
         return { isError: true, content: [{ type: 'text', text: res?.error || '标记下载失败' }] };
       }
+      const snap = store.getDashboardSnapshot(res.project.id, {
+        conversationId: res.project.conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: `素材「${res.asset.title}」已标记为已下载：${res.asset.filePath}` }],
-        structuredContent: { ...store.getDashboardSnapshot(res.project.id), explicitProject: true },
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -402,18 +432,22 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       title: '获取 Flow Studio 完整状态',
       inputSchema: {
         projectId: z.string().optional(),
-        allowedProjectIds: z.array(z.string()).optional(),
+        conversationId: z.string().optional(),
+        initialClean: z.boolean().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async ({ projectId, allowedProjectIds } = {}) => {
-      const snap = store.getDashboardSnapshot(projectId || null, allowedProjectIds ?? null);
+    async ({ projectId, conversationId, initialClean = false } = {}) => {
+      const snap = store.getDashboardSnapshot(projectId || null, {
+        conversationId,
+        initialClean: Boolean(initialClean),
+      });
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
           ...snap,
           explicitProject: Boolean(projectId && snap.activeProject?.id),
-          scopedRefresh: Array.isArray(allowedProjectIds) && allowedProjectIds.length > 0,
+          initialClean: Boolean(initialClean),
         },
       };
     }
@@ -423,15 +457,29 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
     'app_select_project',
     {
       title: '切换展示的视频项目',
-      inputSchema: { projectId: z.string() },
+      inputSchema: {
+        projectId: z.string(),
+        conversationId: z.string().optional(),
+      },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async ({ projectId }) => {
+    async ({ projectId, conversationId }) => {
+      if (!projectId) {
+        const snap = store.getDashboardSnapshot(null, { conversationId, initialClean: true });
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: { ...snap, selectedByUser: true, initialClean: true },
+        };
+      }
       store.selectProject(projectId);
-      const snap = store.getDashboardSnapshot(projectId);
+      const snap = store.getDashboardSnapshot(projectId, { conversationId, initialClean: false });
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: { ...snap, explicitProject: Boolean(snap.activeProject?.id) },
+        structuredContent: {
+          ...snap,
+          selectedByUser: true,
+          explicitProject: Boolean(snap.activeProject?.id),
+        },
       };
     }
   );
@@ -453,9 +501,13 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       if (!res) {
         return { isError: true, content: [{ type: 'text', text: '未找到分镜' }] };
       }
+      const snap = store.getDashboardSnapshot(res.project.id, {
+        conversationId: res.project.conversationId,
+        initialClean: false,
+      });
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: { ...store.getDashboardSnapshot(res.project.id), explicitProject: true },
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -531,14 +583,20 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         total: z.number().positive().optional(),
         resetDate: z.string().optional(),
         note: z.string().optional(),
+        projectId: z.string().optional(),
+        conversationId: z.string().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async (args) => {
+    async ({ projectId, conversationId, ...args }) => {
       store.recordCredits({ ...args, source: 'manual' });
+      const snap = store.getDashboardSnapshot(projectId || null, {
+        conversationId,
+        initialClean: !projectId,
+      });
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: store.getDashboardSnapshot(),
+        structuredContent: { ...snap, initialClean: !projectId },
       };
     }
   );
@@ -563,10 +621,13 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
     'app_pick_local_files',
     {
       title: '呼出系统原生文件选择器批量导入本地素材',
-      inputSchema: {},
+      inputSchema: {
+        projectId: z.string().optional(),
+        conversationId: z.string().optional(),
+      },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async () => {
+    async ({ projectId, conversationId } = {}) => {
       if (process.platform !== 'darwin') {
         return {
           isError: true,
@@ -615,14 +676,21 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       if (pickRes.error) {
         return { isError: true, content: [{ type: 'text', text: pickRes.error }] };
       }
-      const res = store.importLocalFiles({ filePaths: pickRes.paths });
+      const res = store.importLocalFiles({
+        filePaths: pickRes.paths,
+        projectId: projectId || null,
+        conversationId: conversationId || '',
+      });
       if (!res || res.error) {
         return { isError: true, content: [{ type: 'text', text: res?.error || '批量导入失败' }] };
       }
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
-          ...store.getDashboardSnapshot(res.project.id),
+          ...store.getDashboardSnapshot(res.project.id, {
+            conversationId: res.project.conversationId,
+            initialClean: false,
+          }),
           explicitProject: true,
           importedAssetId: res.assets[0]?.id || '',
           importedAssetIds: res.assets.map((a) => a.id),
@@ -642,6 +710,8 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         filePaths: z.array(z.string()).optional(),
         title: z.string().optional(),
         assetType: z.enum(['image', 'video', 'audio', 'final']).optional(),
+        projectId: z.string().optional(),
+        conversationId: z.string().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -655,6 +725,8 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         filePaths: paths,
         title: args.title || '',
         assetType: args.assetType || '',
+        projectId: args.projectId || null,
+        conversationId: args.conversationId || '',
       });
       if (!res || res.error) {
         return { isError: true, content: [{ type: 'text', text: res?.error || '导入失败' }] };
@@ -662,7 +734,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
-          ...store.getDashboardSnapshot(res.project.id),
+          ...store.getDashboardSnapshot(res.project.id, {
+            conversationId: res.project.conversationId,
+            initialClean: false,
+          }),
           explicitProject: true,
           importedAssetId: res.assets[0]?.id || '',
           importedAssetIds: res.assets.map((a) => a.id),
