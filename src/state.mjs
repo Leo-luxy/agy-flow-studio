@@ -18,6 +18,8 @@ export const FLOW_STAGES = [
   { id: 'export', label: '成片导出' },
 ];
 
+const UUID_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function detectActiveConversationId() {
   if (process.env.FLOW_STUDIO_CONVERSATION_ID?.trim()) {
     return process.env.FLOW_STUDIO_CONVERSATION_ID.trim();
@@ -33,11 +35,13 @@ export function detectActiveConversationId() {
   try {
     for (const ent of readdirSync(brainDir, { withFileTypes: true })) {
       if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      if (!UUID_DIR_RE.test(ent.name)) continue;
       const convDir = join(brainDir, ent.name);
       const transcript = join(convDir, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!existsSync(transcript)) continue;
       let mtime = -1;
       try {
-        mtime = existsSync(transcript) ? statSync(transcript).mtimeMs : statSync(convDir).mtimeMs;
+        mtime = statSync(transcript).mtimeMs;
       } catch {
         continue;
       }
@@ -119,6 +123,7 @@ export class FlowStateStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.stateFile = join(dataDir, 'state.json');
+    this._lastStateMtimeMs = 0;
     mkdirSync(this.dataDir, { recursive: true });
     this.state = this._load();
   }
@@ -128,6 +133,8 @@ export class FlowStateStore {
     let loaded = base;
     if (existsSync(this.stateFile)) {
       try {
+        const st = statSync(this.stateFile);
+        this._lastStateMtimeMs = st.mtimeMs;
         const raw = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
         loaded = { ...base, ...raw };
       } catch {
@@ -165,11 +172,28 @@ export class FlowStateStore {
     return loaded;
   }
 
+  _reloadIfChanged() {
+    if (!existsSync(this.stateFile)) return;
+    try {
+      const mtimeMs = statSync(this.stateFile).mtimeMs;
+      if (mtimeMs > this._lastStateMtimeMs) {
+        this.state = this._load();
+      }
+    } catch {
+      // ignore stat errors
+    }
+  }
+
   save() {
     this.state.lastUpdatedAt = new Date().toISOString();
     const tmp = `${this.stateFile}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf-8');
     renameSync(tmp, this.stateFile);
+    try {
+      this._lastStateMtimeMs = statSync(this.stateFile).mtimeMs;
+    } catch {
+      // ignore
+    }
   }
 
   _writeSharedCreditsSnapshot() {
@@ -260,6 +284,11 @@ export class FlowStateStore {
   }
 
   selectProject(projectId) {
+    if (!projectId) {
+      this.state.activeProjectId = null;
+      this.save();
+      return null;
+    }
     const p = (this.state.projects || []).find((x) => x.id === projectId);
     if (!p) return null;
     this.state.activeProjectId = p.id;
@@ -686,6 +715,7 @@ export class FlowStateStore {
   }
 
   getDashboardSnapshot(projectId = null, options = {}) {
+    this._reloadIfChanged();
     const opts = typeof options === 'object' && options !== null ? options : {};
     const targetConvId =
       (opts.conversationId && String(opts.conversationId).trim()) || detectActiveConversationId();

@@ -465,6 +465,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
     },
     async ({ projectId, conversationId }) => {
       if (!projectId) {
+        store.selectProject('');
         const snap = store.getDashboardSnapshot(null, { conversationId, initialClean: true });
         return {
           content: [{ type: 'text', text: 'ok' }],

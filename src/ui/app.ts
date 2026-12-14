@@ -1568,6 +1568,16 @@ function bindEvents(proj: ProjectData | null | undefined): void {
     stageAssetId = '';
     stageFrameUrl = '';
     regions = [];
+    if (!pid) {
+      hasOpenedProjectInView = false;
+      state = {
+        ...state,
+        activeProject: null,
+        activeProjectId: null,
+        logs: [],
+      };
+      render();
+    }
     void callTool('app_select_project', {
       projectId: pid,
       ...(currentConversationId ? { conversationId: currentConversationId } : {}),
