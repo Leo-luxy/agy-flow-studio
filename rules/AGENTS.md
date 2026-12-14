@@ -8,9 +8,10 @@
   - 在 `flow.google` 或 Gemini 网页版生成候选图片/视频后，**禁止未经用户确认就把原文件下载到工作区**。
   - 必须先将页面预览截图或临时缓存图以 `flow_register_asset(downloadState="remote_preview", previewPath=..., remoteUrl=...)` 推送到 Flow Studio 看板供用户在线审片或圈选改图；
   - 仅当用户在看板点击「确认可用并下载到本地」或明确确认采用后，再把原文件正式下载到工作区并调用 `flow_mark_downloaded` 升级为 `downloaded`。
-- **全过程透明监工**：
-  - 开始视频/分镜制作时，必须先调用 `flow_project_create` 和 `flow_open_studio` 唤起右侧看板。
-  - 每次切换阶段、切换模型（例如 `Gemini Web · Nano Banana 3`、`Flow Web · Veo 3.1`、`本地 FFmpeg/Remotion`）、开始或完成某个分镜时，必须同步调用 `flow_step_update` 和 `flow_shot_update`。
+- **全过程走 `flow-studio` MCP 同步看板（强制触发条件）**：
+  - **只要用户要求使用 Google Flow 做图、改图、生视频、定妆或分镜创作**（哪怕只是生成 1 张单图、配图或演示素材），**必须全程走 `flow-studio` MCP 工具链路**，严禁绕过 MCP 仅用内置 `browser` 子代理静默操作而不向看板汇报。
+  - 动手前必须先调用 `flow_project_create`（或复用当前激活项目）与 `flow_open_studio` 唤起并刷新右侧 Flow Studio 看板。
+  - 开始生成、切换阶段、切换模型（例如 `Flow Web · Nano Banana 3`、`Flow Web · Veo 3.1`、`本地 FFmpeg/Remotion`）、完成或重抽某个镜头时，必须同步调用 `flow_step_update` 和 `flow_shot_update`（并先以 `remote_preview` 调用 `flow_register_asset` 推送在线预览）。
   - 每次在 `flow.google` 页面看到可见剩余积分数字时，顺手调用 `flow_record_credits` 落盘快照，并在看板中随时提供独立核对入口。
 - **响应香蕉 3 选区回传**：
   - 当收到来自 Flow Studio 看板的局部选区标注指令时，先调用 `read_file` 查看其中的可视化标注图（`annotatedPath`）和可选黑白蒙版图（`maskPath`），精确识别用户圈选的物体与坐标后再执行局部编辑，并将新结果以 `remote_preview` 登记为新 `Take` 供对比。
