@@ -1,0 +1,622 @@
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, extname, join, resolve } from 'node:path';
+
+export const FLOW_STAGES = [
+  { id: 'planning', label: '分镜策划' },
+  { id: 'keyframe', label: '定妆参考' },
+  { id: 'video', label: '逐镜生成' },
+  { id: 'editing', label: '剪辑配音' },
+  { id: 'export', label: '成片导出' },
+];
+
+export function resolveDataDir(argv = process.argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--data-dir=')) {
+      return resolve(arg.slice('--data-dir='.length));
+    }
+    if (arg === '--data-dir' && argv[i + 1]) {
+      return resolve(argv[i + 1]);
+    }
+  }
+  if (process.env.FLOW_STUDIO_DATA_DIR?.trim()) {
+    return resolve(process.env.FLOW_STUDIO_DATA_DIR.trim());
+  }
+  return join(homedir(), '.gemini', 'config', 'plugins', 'flow-studio', 'data');
+}
+
+export function resolveCreditsSnapshotPath() {
+  if (process.env.FLOW_CREDITS_PATH?.trim()) {
+    return resolve(process.env.FLOW_CREDITS_PATH.trim());
+  }
+  return join(homedir(), '.gemini', 'config', 'plugins', 'flow-studio', 'credits-snapshot.json');
+}
+
+export function inferMimeType(filePath) {
+  const ext = extname(filePath || '').toLowerCase();
+  const map = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+export function createDefaultState() {
+  return {
+    version: 1,
+    activeProjectId: null,
+    projects: [],
+    credits: {
+      available: false,
+      remaining: null,
+      total: null,
+      usedThisCycle: 0,
+      resetDate: null,
+      observedAt: null,
+      source: null,
+      note: null,
+      recentEntries: [],
+    },
+    logs: [],
+    lastUpdatedAt: new Date().toISOString(),
+  };
+}
+
+export class FlowStateStore {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.stateFile = join(dataDir, 'state.json');
+    mkdirSync(this.dataDir, { recursive: true });
+    this.state = this._load();
+  }
+
+  _load() {
+    if (!existsSync(this.stateFile)) {
+      return createDefaultState();
+    }
+    try {
+      const raw = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
+      return { ...createDefaultState(), ...raw };
+    } catch {
+      return createDefaultState();
+    }
+  }
+
+  save() {
+    this.state.lastUpdatedAt = new Date().toISOString();
+    const tmp = `${this.stateFile}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf-8');
+    renameSync(tmp, this.stateFile);
+  }
+
+  _writeSharedCreditsSnapshot() {
+    const target = resolveCreditsSnapshotPath();
+    try {
+      mkdirSync(dirname(target), { recursive: true });
+      const payload = {
+        version: 1,
+        ...this.state.credits,
+        updatedAt: new Date().toISOString(),
+      };
+      const tmp = `${target}.tmp`;
+      writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
+      renameSync(tmp, target);
+    } catch {
+      // 共享路径写入失败不应阻塞导演看板主流程
+    }
+  }
+
+  addLog(message, detail = null) {
+    const entry = {
+      id: `flog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      message,
+      detail,
+      at: new Date().toISOString(),
+    };
+    this.state.logs = [entry, ...(this.state.logs || [])].slice(0, 80);
+    this.save();
+    return entry;
+  }
+
+  getActiveProject(projectId = null) {
+    const targetId = projectId || this.state.activeProjectId;
+    if (!targetId) return (this.state.projects || [])[0] || null;
+    return (this.state.projects || []).find((p) => p.id === targetId) || null;
+  }
+
+  createProject({ title, theme, aspectRatio = '16:9', targetDurationSec = 30, engine = 'flow_web', outputDir = '' }) {
+    const id = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const project = {
+      id,
+      title,
+      theme: theme || title,
+      aspectRatio,
+      targetDurationSec,
+      engine,
+      outputDir,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      liveStatus: {
+        stage: 'planning',
+        status: 'running',
+        channel: engine === 'gemini_api' ? 'Gemini API' : 'Flow 网页端',
+        activeModel: 'Agent 导演规划',
+        actionText: '正在拆解创意与分镜脚本',
+        activeShotId: null,
+        progress: 5,
+        waitReason: null,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      shots: [],
+      assets: [],
+    };
+    this.state.projects = [project, ...(this.state.projects || [])];
+    this.state.activeProjectId = id;
+    this.addLog(`创建项目「${title}」(${aspectRatio} · ${engine})`);
+    this.save();
+    return project;
+  }
+
+  selectProject(projectId) {
+    const p = (this.state.projects || []).find((x) => x.id === projectId);
+    if (!p) return null;
+    this.state.activeProjectId = p.id;
+    this.save();
+    return p;
+  }
+
+  deleteProject(projectId) {
+    const before = (this.state.projects || []).length;
+    this.state.projects = (this.state.projects || []).filter((p) => p.id !== projectId);
+    if (this.state.activeProjectId === projectId) {
+      this.state.activeProjectId = this.state.projects[0]?.id || null;
+    }
+    this.save();
+    return (this.state.projects || []).length < before;
+  }
+
+  planStoryboard(projectId, shotsInput) {
+    const proj = this.getActiveProject(projectId);
+    if (!proj) return null;
+
+    const existingByOrder = new Map((proj.shots || []).map((s) => [s.order, s]));
+    proj.shots = shotsInput
+      .map((s, idx) => {
+        const order = s.order ?? idx + 1;
+        const prev = existingByOrder.get(order);
+        return {
+          id: prev?.id || `shot_${order}_${Math.random().toString(36).slice(2, 5)}`,
+          order,
+          title: s.title,
+          summary: s.summary,
+          prompt: s.prompt,
+          plannedModel: s.plannedModel || 'Veo 3.1',
+          durationSec: s.durationSec ?? 5,
+          cameraNote: s.cameraNote || '',
+          referenceNote: s.referenceNote || '',
+          status: prev?.status || 'pending',
+          actualModel: prev?.actualModel || null,
+          elapsedSec: prev?.elapsedSec ?? null,
+          approvedAssetId: prev?.approvedAssetId || null,
+          note: prev?.note || null,
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+
+    proj.updatedAt = new Date().toISOString();
+    this.addLog(`项目「${proj.title}」已规划 ${proj.shots.length} 个分镜`);
+    this.save();
+    return proj;
+  }
+
+  updateStep(projectId, patch) {
+    const proj = this.getActiveProject(projectId);
+    if (!proj) return null;
+
+    const prev = proj.liveStatus || {};
+    const stepChanged =
+      (patch.actionText && patch.actionText !== prev.actionText) ||
+      (patch.activeShotId !== undefined && patch.activeShotId !== prev.activeShotId) ||
+      (patch.stage && patch.stage !== prev.stage);
+
+    proj.liveStatus = {
+      ...prev,
+      ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)),
+      startedAt: stepChanged || patch.status === 'running' && prev.status !== 'running'
+        ? new Date().toISOString()
+        : prev.startedAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    proj.updatedAt = new Date().toISOString();
+
+    const modelLabel = proj.liveStatus.activeModel ? `[${proj.liveStatus.activeModel}] ` : '';
+    const waitLabel = proj.liveStatus.status === 'waiting_user' && proj.liveStatus.waitReason
+      ? `（等待用户：${proj.liveStatus.waitReason}）`
+      : '';
+    this.addLog(`${modelLabel}${proj.liveStatus.actionText || proj.liveStatus.stage}${waitLabel}`);
+    this.save();
+    return proj;
+  }
+
+  updateShot(projectId, shotIdOrOrder, patch) {
+    const proj = this.getActiveProject(projectId);
+    if (!proj) return null;
+    const shot = (proj.shots || []).find(
+      (s) => s.id === shotIdOrOrder || String(s.order) === String(shotIdOrOrder)
+    );
+    if (!shot) return null;
+
+    Object.assign(
+      shot,
+      Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined))
+    );
+    proj.updatedAt = new Date().toISOString();
+    this.addLog(`分镜 #${shot.order}「${shot.title}」状态 → ${shot.status}${shot.actualModel ? ` (${shot.actualModel})` : ''}`);
+    this.save();
+    return { project: proj, shot };
+  }
+
+  registerAsset(projectId, input) {
+    const proj = this.getActiveProject(projectId);
+    if (!proj) return null;
+
+    const hasFile = Boolean(input.filePath && String(input.filePath).trim());
+    const absFilePath = hasFile ? resolve(String(input.filePath).trim()) : '';
+    if (hasFile && !existsSync(absFilePath)) {
+      return { error: `本地文件不存在：${absFilePath}` };
+    }
+
+    let previewFilePath = '';
+    if (input.previewPath && String(input.previewPath).trim()) {
+      const absPrev = resolve(String(input.previewPath).trim());
+      if (!existsSync(absPrev)) {
+        return { error: `预览文件不存在：${absPrev}` };
+      }
+      previewFilePath = absPrev;
+    } else if (input.previewBase64 && String(input.previewBase64).trim()) {
+      const prevDir = join(this.dataDir, 'previews');
+      mkdirSync(prevDir, { recursive: true });
+      const stripDataUrl = (b64) => String(b64 || '').replace(/^data:[^;]+;base64,/, '');
+      previewFilePath = join(prevDir, `prev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`);
+      writeFileSync(previewFilePath, Buffer.from(stripDataUrl(input.previewBase64), 'base64'));
+    }
+
+    if (!absFilePath && !previewFilePath && !input.remoteUrl) {
+      return { error: '必须至少提供 filePath、previewPath/previewBase64 或 remoteUrl 之一。' };
+    }
+
+    const downloadState =
+      input.downloadState || (absFilePath ? 'downloaded' : 'remote_preview');
+    const readablePath = absFilePath || previewFilePath;
+    const stSize = readablePath && existsSync(readablePath) ? statSync(readablePath).size : 0;
+    const mimeType = readablePath
+      ? inferMimeType(readablePath)
+      : input.assetType === 'video' || input.assetType === 'final'
+      ? 'video/mp4'
+      : input.assetType === 'audio'
+      ? 'audio/mpeg'
+      : 'image/png';
+
+    const sameGroup = (proj.assets || []).filter(
+      (a) => a.shotId === (input.shotId || null) && a.assetType === input.assetType
+    );
+    const take = input.take ?? sameGroup.length + 1;
+
+    const asset = {
+      id: `ast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      shotId: input.shotId || null,
+      assetType: input.assetType, // 'image' | 'video' | 'audio' | 'final'
+      take,
+      title: input.title || `Take ${take}`,
+      downloadState,
+      filePath: absFilePath,
+      previewFilePath,
+      remoteUrl: input.remoteUrl || '',
+      mimeType,
+      sizeBytes: stSize,
+      modelUsed: input.modelUsed || proj.liveStatus?.activeModel || '',
+      promptUsed: input.promptUsed || '',
+      status: input.autoApprove ? 'approved' : 'ready',
+      createdAt: new Date().toISOString(),
+    };
+    proj.assets = [asset, ...(proj.assets || [])];
+
+    if (asset.shotId) {
+      const shot = (proj.shots || []).find((s) => s.id === asset.shotId || String(s.order) === String(asset.shotId));
+      if (shot) {
+        asset.shotId = shot.id;
+        if (input.autoApprove) {
+          shot.status = 'approved';
+          shot.approvedAssetId = asset.id;
+        } else if (shot.status === 'generating' || shot.status === 'pending') {
+          shot.status = 'review';
+        }
+        if (asset.modelUsed) shot.actualModel = asset.modelUsed;
+      }
+    }
+
+    proj.updatedAt = new Date().toISOString();
+    const stateTag = downloadState === 'downloaded' ? '已下载本地' : '在线预览';
+    this.addLog(`登记素材：${asset.title} (${asset.assetType} · Take ${take} · ${stateTag})`);
+    this.save();
+    return { project: proj, asset };
+  }
+
+  markAssetDownloaded(projectId, { assetId, filePath, autoApprove = false }) {
+    const proj = this.getActiveProject(projectId);
+    const absPath = resolve(String(filePath || '').trim());
+    if (!absPath || !existsSync(absPath)) {
+      return { error: `本地文件不存在：${filePath}` };
+    }
+
+    let targetProj = proj;
+    let asset = proj ? (proj.assets || []).find((a) => a.id === assetId) : null;
+    if (!asset) {
+      for (const p of this.state.projects || []) {
+        const hit = (p.assets || []).find((a) => a.id === assetId);
+        if (hit) {
+          targetProj = p;
+          asset = hit;
+          break;
+        }
+      }
+    }
+    if (!asset || !targetProj) {
+      return { error: `未找到素材：${assetId}` };
+    }
+
+    const st = statSync(absPath);
+    asset.filePath = absPath;
+    asset.downloadState = 'downloaded';
+    asset.mimeType = inferMimeType(absPath);
+    asset.sizeBytes = st.size;
+    if (autoApprove) {
+      asset.status = 'approved';
+      if (asset.shotId) {
+        const shot = (targetProj.shots || []).find((s) => s.id === asset.shotId);
+        if (shot) {
+          shot.status = 'approved';
+          shot.approvedAssetId = asset.id;
+        }
+      }
+    }
+
+    targetProj.updatedAt = new Date().toISOString();
+    this.addLog(`已确认并下载到本地：${asset.title} (${absPath})`);
+    this.save();
+    return { project: targetProj, asset };
+  }
+
+  setShotDecision(projectId, shotId, decision, assetId = null) {
+    const proj = this.getActiveProject(projectId);
+    if (!proj) return null;
+    const shot = (proj.shots || []).find((s) => s.id === shotId);
+    if (!shot) return null;
+
+    if (decision === 'approved') {
+      shot.status = 'approved';
+      if (assetId) {
+        shot.approvedAssetId = assetId;
+        for (const a of proj.assets || []) {
+          if (a.shotId === shot.id) {
+            a.status = a.id === assetId ? 'approved' : 'archived';
+          }
+        }
+      }
+      this.addLog(`导演已定稿分镜 #${shot.order}「${shot.title}」`);
+    } else if (decision === 'rejected') {
+      shot.status = 'rejected';
+      this.addLog(`导演退回重做分镜 #${shot.order}「${shot.title}」`);
+    }
+    proj.updatedAt = new Date().toISOString();
+    this.save();
+    return { project: proj, shot };
+  }
+
+  findAssetById(assetId) {
+    for (const proj of this.state.projects || []) {
+      const found = (proj.assets || []).find((a) => a.id === assetId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  importLocalFiles({ filePaths = [], title = '', assetType = '' }) {
+    const cleanPaths = (Array.isArray(filePaths) ? filePaths : [filePaths])
+      .map((p) => String(p || '').trim())
+      .filter(Boolean);
+    if (cleanPaths.length === 0) {
+      return { error: '未提供任何有效文件路径。' };
+    }
+
+    let proj = this.getActiveProject();
+    if (!proj) {
+      proj = this.createProject({
+        title: '本地审片与修图',
+        theme: '工作区本地图片/视频导入与局部修改',
+        engine: 'flow_web',
+      });
+    }
+
+    const imported = [];
+    const errors = [];
+    for (const rawPath of cleanPaths) {
+      const absPath = resolve(rawPath);
+      if (!existsSync(absPath)) {
+        errors.push(`文件不存在：${rawPath}`);
+        continue;
+      }
+      const mime = inferMimeType(absPath);
+      const inferredType =
+        assetType ||
+        (mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : 'image');
+      const res = this.registerAsset(proj.id, {
+        assetType: inferredType,
+        downloadState: 'downloaded',
+        filePath: absPath,
+        title: title && cleanPaths.length === 1 ? title : absPath.split('/').pop() || '导入素材',
+        modelUsed: '本地导入',
+      });
+      if (res?.asset) imported.push(res.asset);
+      else if (res?.error) errors.push(res.error);
+    }
+
+    if (imported.length === 0) {
+      return { error: errors[0] || '导入失败' };
+    }
+    return { project: proj, assets: imported, errors };
+  }
+
+  importLocalFile({ filePath, title = '', assetType = '' }) {
+    const res = this.importLocalFiles({ filePaths: [filePath], title, assetType });
+    if (res.error) return res;
+    return { project: res.project, asset: res.assets[0] };
+  }
+
+  saveAnnotation({
+    projectId = null,
+    assetId = null,
+    sourcePath = '',
+    annotatedBase64,
+    maskBase64 = '',
+    frameBase64 = '',
+    regions = [],
+    instruction = '',
+  }) {
+    const proj = this.getActiveProject(projectId);
+    const baseDir = proj?.outputDir ? resolve(proj.outputDir) : this.dataDir;
+    const annDir = join(baseDir, 'annotations');
+    mkdirSync(annDir, { recursive: true });
+
+    const ts = Date.now();
+    const stripDataUrl = (b64) => String(b64 || '').replace(/^data:[^;]+;base64,/, '');
+
+    const annotatedPath = join(annDir, `annotated_${ts}.png`);
+    writeFileSync(annotatedPath, Buffer.from(stripDataUrl(annotatedBase64), 'base64'));
+
+    let maskPath = null;
+    if (maskBase64) {
+      maskPath = join(annDir, `mask_${ts}.png`);
+      writeFileSync(maskPath, Buffer.from(stripDataUrl(maskBase64), 'base64'));
+    }
+
+    let framePath = null;
+    if (frameBase64) {
+      framePath = join(annDir, `frame_${ts}.png`);
+      writeFileSync(framePath, Buffer.from(stripDataUrl(frameBase64), 'base64'));
+    }
+
+    const asset = assetId ? this.findAssetById(assetId) : null;
+    const finalSourcePath = sourcePath || asset?.filePath || asset?.previewFilePath || framePath || '';
+
+    const record = {
+      id: `ann_${ts}`,
+      projectId: proj?.id || null,
+      assetId: assetId || null,
+      sourcePath: finalSourcePath,
+      annotatedPath,
+      maskPath,
+      framePath,
+      regions,
+      instruction,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (proj) {
+      proj.annotations = [record, ...(proj.annotations || [])].slice(0, 30);
+      proj.updatedAt = new Date().toISOString();
+    }
+    this.addLog(
+      `已保存局部选区标注（${regions.length} 处选区）`,
+      { annotatedPath, maskPath, framePath }
+    );
+    this.save();
+    return { ok: true, ...record };
+  }
+
+  recordCredits({ remaining, total, resetDate, delta, note, source = 'browser_observed' }) {
+    const prev = this.state.credits || {};
+    const nextRemaining = remaining !== undefined ? remaining : prev.remaining;
+    const nextTotal = total !== undefined ? total : prev.total;
+    const nextUsed =
+      typeof delta === 'number' && delta > 0
+        ? Number(((prev.usedThisCycle || 0) + delta).toFixed(2))
+        : prev.usedThisCycle || 0;
+
+    const entry =
+      delta || note
+        ? {
+            id: `cred_${Date.now()}`,
+            delta: delta ?? null,
+            remainingAfter: nextRemaining ?? null,
+            note: note || '积分记录更新',
+            source,
+            at: new Date().toISOString(),
+          }
+        : null;
+
+    const entries = entry
+      ? [entry, ...(prev.recentEntries || [])].slice(0, 20)
+      : prev.recentEntries || [];
+
+    this.state.credits = {
+      available: nextRemaining !== null && nextRemaining !== undefined,
+      remaining: nextRemaining ?? null,
+      total: nextTotal ?? null,
+      usedThisCycle: nextUsed,
+      resetDate: resetDate !== undefined ? resetDate : prev.resetDate ?? null,
+      observedAt: new Date().toISOString(),
+      source,
+      note: note ?? prev.note ?? null,
+      recentEntries: entries,
+    };
+
+    if (entry) {
+      this.addLog(`Flow 积分更新：剩余 ${nextRemaining ?? '--'}${delta ? ` (本次 -${delta})` : ''}`);
+    }
+    this.save();
+    this._writeSharedCreditsSnapshot();
+    return this.state.credits;
+  }
+
+  getDashboardSnapshot(projectId = null) {
+    const activeProject = this.getActiveProject(projectId);
+    return {
+      activeProjectId: activeProject?.id || null,
+      activeProject,
+      projects: (this.state.projects || []).map((p) => ({
+        id: p.id,
+        title: p.title,
+        aspectRatio: p.aspectRatio,
+        engine: p.engine,
+        status: p.liveStatus?.status || 'idle',
+        stage: p.liveStatus?.stage || 'planning',
+        shotsCount: (p.shots || []).length,
+        approvedCount: (p.shots || []).filter((s) => s.status === 'approved').length,
+        updatedAt: p.updatedAt,
+      })),
+      credits: this.state.credits,
+      logs: (this.state.logs || []).slice(0, 40),
+      stages: FLOW_STAGES,
+    };
+  }
+}

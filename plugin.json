@@ -1,0 +1,21 @@
+{
+  "name": "flow-studio",
+  "displayName": "Flow Studio",
+  "version": "1.0.0",
+  "description": "AI 视频导演台与分镜进度看板：兼容 Google Flow 官方内置浏览器与 Gemini API 双合规通道，实时展示调用模型、五阶段流水线、先预览后下载审片、系统批量导入与香蕉 3 视觉选区局部改图。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Leo-luxy",
+    "url": "https://github.com/Leo-luxy"
+  },
+  "homepage": "https://github.com/Leo-luxy/agy-flow-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Leo-luxy/agy-flow-studio"
+  },
+  "suggestedPrompts": [
+    "打开 Flow Studio 导演看板，帮我策划一条 30 秒产品宣传片分镜",
+    "使用 Google Flow 为当前分镜生成参考图与 Veo 视频并先推送在线预览",
+    "导入本地图片并用香蕉 3 视觉选区标注需要局部修改的物体"
+  ]
+}
