@@ -89,15 +89,42 @@ export class FlowStateStore {
   }
 
   _load() {
-    if (!existsSync(this.stateFile)) {
-      return createDefaultState();
+    const base = createDefaultState();
+    // 切换会话或重启服务时回到干净初始态：仅恢复账号级 Flow 积分快照，不载入历史会话项目
+    const sharedCredits = resolveCreditsSnapshotPath();
+    if (existsSync(sharedCredits)) {
+      try {
+        const snap = JSON.parse(readFileSync(sharedCredits, 'utf-8'));
+        if (snap && typeof snap === 'object') {
+          base.credits = {
+            ...base.credits,
+            available: Boolean(snap.available),
+            remaining: snap.remaining ?? null,
+            total: snap.total ?? null,
+            usedThisCycle: snap.usedThisCycle ?? 0,
+            resetDate: snap.resetDate ?? null,
+            observedAt: snap.observedAt ?? null,
+            source: snap.source ?? null,
+            note: snap.note ?? null,
+            recentEntries: Array.isArray(snap.recentEntries) ? snap.recentEntries : [],
+          };
+          return base;
+        }
+      } catch {
+        // 忽略损坏的积分快照，回退检查本地 state.json
+      }
     }
-    try {
-      const raw = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
-      return { ...createDefaultState(), ...raw };
-    } catch {
-      return createDefaultState();
+    if (existsSync(this.stateFile)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.stateFile, 'utf-8'));
+        if (raw?.credits && typeof raw.credits === 'object') {
+          base.credits = { ...base.credits, ...raw.credits };
+        }
+      } catch {
+        // ignore
+      }
     }
+    return base;
   }
 
   save() {
@@ -598,12 +625,32 @@ export class FlowStateStore {
     return this.state.credits;
   }
 
-  getDashboardSnapshot(projectId = null) {
-    const activeProject = this.getActiveProject(projectId);
+  getDashboardSnapshot(projectId = null, allowedProjectIds = null) {
+    const allProjects = this.state.projects || [];
+    const hasAllowList = Array.isArray(allowedProjectIds);
+    const allowSet = hasAllowList ? new Set(allowedProjectIds) : null;
+    const scopedProjects = hasAllowList
+      ? allProjects.filter((p) => allowSet.has(p.id))
+      : allProjects;
+
+    let activeProject = null;
+    if (hasAllowList) {
+      if (projectId && allowSet.has(projectId)) {
+        activeProject = scopedProjects.find((p) => p.id === projectId) || null;
+      } else {
+        activeProject =
+          scopedProjects.find((p) => p.id === this.state.activeProjectId) ||
+          scopedProjects[0] ||
+          null;
+      }
+    } else {
+      activeProject = this.getActiveProject(projectId);
+    }
+
     return {
       activeProjectId: activeProject?.id || null,
       activeProject,
-      projects: (this.state.projects || []).map((p) => ({
+      projects: scopedProjects.map((p) => ({
         id: p.id,
         title: p.title,
         aspectRatio: p.aspectRatio,
@@ -615,7 +662,7 @@ export class FlowStateStore {
         updatedAt: p.updatedAt,
       })),
       credits: this.state.credits,
-      logs: (this.state.logs || []).slice(0, 40),
+      logs: hasAllowList && scopedProjects.length === 0 ? [] : (this.state.logs || []).slice(0, 40),
       stages: FLOW_STAGES,
     };
   }

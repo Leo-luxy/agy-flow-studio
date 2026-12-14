@@ -119,7 +119,10 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(projectId || null);
       return {
         content: [{ type: 'text', text: summarizeSnapshot(snap) }],
-        structuredContent: snap,
+        structuredContent: {
+          ...snap,
+          explicitProject: Boolean(projectId && snap.activeProject?.id),
+        },
       };
     }
   );
@@ -147,7 +150,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(project.id);
       return {
         content: [{ type: 'text', text: `已创建项目「${project.title}」(ID: ${project.id})` }],
-        structuredContent: snap,
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -207,7 +210,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(proj.id);
       return {
         content: [{ type: 'text', text: `已写入 ${proj.shots.length} 个分镜到「${proj.title}」。` }],
-        structuredContent: snap,
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -242,7 +245,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(proj.id);
       return {
         content: [{ type: 'text', text: summarizeSnapshot(snap) }],
-        structuredContent: snap,
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -274,7 +277,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(res.project.id);
       return {
         content: [{ type: 'text', text: `分镜 #${res.shot.order} 已更新为 ${res.shot.status}` }],
-        structuredContent: snap,
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -324,7 +327,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
             text: `已登记素材「${res.asset.title}」[${res.asset.downloadState}] (${res.asset.mimeType}, ${res.asset.sizeBytes} B, assetId=${res.asset.id})`,
           },
         ],
-        structuredContent: snap,
+        structuredContent: { ...snap, explicitProject: true },
       };
     }
   );
@@ -352,7 +355,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       }
       return {
         content: [{ type: 'text', text: `素材「${res.asset.title}」已标记为已下载：${res.asset.filePath}` }],
-        structuredContent: store.getDashboardSnapshot(res.project.id),
+        structuredContent: { ...store.getDashboardSnapshot(res.project.id), explicitProject: true },
       };
     }
   );
@@ -397,14 +400,21 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
     'app_get_state',
     {
       title: '获取 Flow Studio 完整状态',
-      inputSchema: { projectId: z.string().optional() },
+      inputSchema: {
+        projectId: z.string().optional(),
+        allowedProjectIds: z.array(z.string()).optional(),
+      },
       _meta: { ui: { visibility: ['app'] } },
     },
-    async ({ projectId } = {}) => {
-      const snap = store.getDashboardSnapshot(projectId || null);
+    async ({ projectId, allowedProjectIds } = {}) => {
+      const snap = store.getDashboardSnapshot(projectId || null, allowedProjectIds ?? null);
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: snap,
+        structuredContent: {
+          ...snap,
+          explicitProject: Boolean(projectId && snap.activeProject?.id),
+          scopedRefresh: Array.isArray(allowedProjectIds) && allowedProjectIds.length > 0,
+        },
       };
     }
   );
@@ -421,7 +431,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(projectId);
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: snap,
+        structuredContent: { ...snap, explicitProject: Boolean(snap.activeProject?.id) },
       };
     }
   );
@@ -445,7 +455,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       }
       return {
         content: [{ type: 'text', text: 'ok' }],
-        structuredContent: store.getDashboardSnapshot(res.project.id),
+        structuredContent: { ...store.getDashboardSnapshot(res.project.id), explicitProject: true },
       };
     }
   );
@@ -613,6 +623,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
           ...store.getDashboardSnapshot(res.project.id),
+          explicitProject: true,
           importedAssetId: res.assets[0]?.id || '',
           importedAssetIds: res.assets.map((a) => a.id),
           importedCount: res.assets.length,
@@ -652,6 +663,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
           ...store.getDashboardSnapshot(res.project.id),
+          explicitProject: true,
           importedAssetId: res.assets[0]?.id || '',
           importedAssetIds: res.assets.map((a) => a.id),
           importedCount: res.assets.length,
@@ -699,7 +711,7 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {
           annotationResult: res,
-          dashboard: store.getDashboardSnapshot(res.projectId),
+          dashboard: { ...store.getDashboardSnapshot(res.projectId), explicitProject: true },
         },
       };
     }

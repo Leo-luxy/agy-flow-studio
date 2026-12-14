@@ -142,6 +142,27 @@ test('flow-studio MCP server end-to-end smoke test', async () => {
     assert.equal(updatedAsset.filePath, sampleImg);
     assert.equal(markRes.structuredContent.activeProject.shots[0].status, 'approved');
 
+    // 会话隔离测试：空 allowedProjectIds 仅保留积分并回到干净初始状态；指定本项目 ID 仅返回本会话项目
+    await client.callTool({
+      name: 'flow_record_credits',
+      arguments: { remaining: 9740, source: 'browser_observed' },
+    });
+    const cleanInitRes = await client.callTool({
+      name: 'app_get_state',
+      arguments: { allowedProjectIds: [] },
+    });
+    assert.equal(cleanInitRes.structuredContent.activeProject, null);
+    assert.equal(cleanInitRes.structuredContent.projects.length, 0);
+    assert.equal(cleanInitRes.structuredContent.logs.length, 0);
+    assert.equal(cleanInitRes.structuredContent.credits.remaining, 9740);
+
+    const scopedRes = await client.callTool({
+      name: 'app_get_state',
+      arguments: { allowedProjectIds: [projId] },
+    });
+    assert.equal(scopedRes.structuredContent.projects.length, 1);
+    assert.equal(scopedRes.structuredContent.activeProject.id, projId);
+
     // UI 资源校验
     const readRes = await client.readResource({ uri: 'ui://flow-studio/app.html' });
     const item = readRes.contents?.[0];
@@ -149,6 +170,7 @@ test('flow-studio MCP server end-to-end smoke test', async () => {
     assert.ok(!item.text.includes('Quota Monitor'));
     assert.ok(item.text.includes('选择本地素材 (支持多选)'));
     assert.ok(item.text.includes('确认可用并下载到本地'));
+    assert.ok(item.text.includes('live-top-corner'));
     assert.ok(Buffer.byteLength(item.text, 'utf-8') < 1024 * 1024);
   } finally {
     await client.close();

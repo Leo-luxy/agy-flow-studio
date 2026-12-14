@@ -21649,15 +21649,39 @@ var FlowStateStore = class {
     this.state = this._load();
   }
   _load() {
-    if (!(0, import_node_fs.existsSync)(this.stateFile)) {
-      return createDefaultState();
+    const base = createDefaultState();
+    const sharedCredits = resolveCreditsSnapshotPath();
+    if ((0, import_node_fs.existsSync)(sharedCredits)) {
+      try {
+        const snap = JSON.parse((0, import_node_fs.readFileSync)(sharedCredits, "utf-8"));
+        if (snap && typeof snap === "object") {
+          base.credits = {
+            ...base.credits,
+            available: Boolean(snap.available),
+            remaining: snap.remaining ?? null,
+            total: snap.total ?? null,
+            usedThisCycle: snap.usedThisCycle ?? 0,
+            resetDate: snap.resetDate ?? null,
+            observedAt: snap.observedAt ?? null,
+            source: snap.source ?? null,
+            note: snap.note ?? null,
+            recentEntries: Array.isArray(snap.recentEntries) ? snap.recentEntries : []
+          };
+          return base;
+        }
+      } catch {
+      }
     }
-    try {
-      const raw = JSON.parse((0, import_node_fs.readFileSync)(this.stateFile, "utf-8"));
-      return { ...createDefaultState(), ...raw };
-    } catch {
-      return createDefaultState();
+    if ((0, import_node_fs.existsSync)(this.stateFile)) {
+      try {
+        const raw = JSON.parse((0, import_node_fs.readFileSync)(this.stateFile, "utf-8"));
+        if (raw?.credits && typeof raw.credits === "object") {
+          base.credits = { ...base.credits, ...raw.credits };
+        }
+      } catch {
+      }
     }
+    return base;
   }
   save() {
     this.state.lastUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -22079,12 +22103,25 @@ var FlowStateStore = class {
     this._writeSharedCreditsSnapshot();
     return this.state.credits;
   }
-  getDashboardSnapshot(projectId = null) {
-    const activeProject = this.getActiveProject(projectId);
+  getDashboardSnapshot(projectId = null, allowedProjectIds = null) {
+    const allProjects = this.state.projects || [];
+    const hasAllowList = Array.isArray(allowedProjectIds);
+    const allowSet = hasAllowList ? new Set(allowedProjectIds) : null;
+    const scopedProjects = hasAllowList ? allProjects.filter((p) => allowSet.has(p.id)) : allProjects;
+    let activeProject = null;
+    if (hasAllowList) {
+      if (projectId && allowSet.has(projectId)) {
+        activeProject = scopedProjects.find((p) => p.id === projectId) || null;
+      } else {
+        activeProject = scopedProjects.find((p) => p.id === this.state.activeProjectId) || scopedProjects[0] || null;
+      }
+    } else {
+      activeProject = this.getActiveProject(projectId);
+    }
     return {
       activeProjectId: activeProject?.id || null,
       activeProject,
-      projects: (this.state.projects || []).map((p) => ({
+      projects: scopedProjects.map((p) => ({
         id: p.id,
         title: p.title,
         aspectRatio: p.aspectRatio,
@@ -22096,7 +22133,7 @@ var FlowStateStore = class {
         updatedAt: p.updatedAt
       })),
       credits: this.state.credits,
-      logs: (this.state.logs || []).slice(0, 40),
+      logs: hasAllowList && scopedProjects.length === 0 ? [] : (this.state.logs || []).slice(0, 40),
       stages: FLOW_STAGES
     };
   }
@@ -22206,7 +22243,10 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(projectId || null);
       return {
         content: [{ type: "text", text: summarizeSnapshot(snap) }],
-        structuredContent: snap
+        structuredContent: {
+          ...snap,
+          explicitProject: Boolean(projectId && snap.activeProject?.id)
+        }
       };
     }
   );
@@ -22232,7 +22272,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(project.id);
       return {
         content: [{ type: "text", text: `\u5DF2\u521B\u5EFA\u9879\u76EE\u300C${project.title}\u300D(ID: ${project.id})` }],
-        structuredContent: snap
+        structuredContent: { ...snap, explicitProject: true }
       };
     }
   );
@@ -22285,7 +22325,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(proj.id);
       return {
         content: [{ type: "text", text: `\u5DF2\u5199\u5165 ${proj.shots.length} \u4E2A\u5206\u955C\u5230\u300C${proj.title}\u300D\u3002` }],
-        structuredContent: snap
+        structuredContent: { ...snap, explicitProject: true }
       };
     }
   );
@@ -22317,7 +22357,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(proj.id);
       return {
         content: [{ type: "text", text: summarizeSnapshot(snap) }],
-        structuredContent: snap
+        structuredContent: { ...snap, explicitProject: true }
       };
     }
   );
@@ -22347,7 +22387,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(res.project.id);
       return {
         content: [{ type: "text", text: `\u5206\u955C #${res.shot.order} \u5DF2\u66F4\u65B0\u4E3A ${res.shot.status}` }],
-        structuredContent: snap
+        structuredContent: { ...snap, explicitProject: true }
       };
     }
   );
@@ -22391,7 +22431,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
             text: `\u5DF2\u767B\u8BB0\u7D20\u6750\u300C${res.asset.title}\u300D[${res.asset.downloadState}] (${res.asset.mimeType}, ${res.asset.sizeBytes} B, assetId=${res.asset.id})`
           }
         ],
-        structuredContent: snap
+        structuredContent: { ...snap, explicitProject: true }
       };
     }
   );
@@ -22417,7 +22457,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       }
       return {
         content: [{ type: "text", text: `\u7D20\u6750\u300C${res.asset.title}\u300D\u5DF2\u6807\u8BB0\u4E3A\u5DF2\u4E0B\u8F7D\uFF1A${res.asset.filePath}` }],
-        structuredContent: store.getDashboardSnapshot(res.project.id)
+        structuredContent: { ...store.getDashboardSnapshot(res.project.id), explicitProject: true }
       };
     }
   );
@@ -22456,14 +22496,21 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
     "app_get_state",
     {
       title: "\u83B7\u53D6 Flow Studio \u5B8C\u6574\u72B6\u6001",
-      inputSchema: { projectId: external_exports.string().optional() },
+      inputSchema: {
+        projectId: external_exports.string().optional(),
+        allowedProjectIds: external_exports.array(external_exports.string()).optional()
+      },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async ({ projectId } = {}) => {
-      const snap = store.getDashboardSnapshot(projectId || null);
+    async ({ projectId, allowedProjectIds } = {}) => {
+      const snap = store.getDashboardSnapshot(projectId || null, allowedProjectIds ?? null);
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: snap
+        structuredContent: {
+          ...snap,
+          explicitProject: Boolean(projectId && snap.activeProject?.id),
+          scopedRefresh: Array.isArray(allowedProjectIds) && allowedProjectIds.length > 0
+        }
       };
     }
   );
@@ -22479,7 +22526,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       const snap = store.getDashboardSnapshot(projectId);
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: snap
+        structuredContent: { ...snap, explicitProject: Boolean(snap.activeProject?.id) }
       };
     }
   );
@@ -22502,7 +22549,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       }
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: store.getDashboardSnapshot(res.project.id)
+        structuredContent: { ...store.getDashboardSnapshot(res.project.id), explicitProject: true }
       };
     }
   );
@@ -22655,6 +22702,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
         content: [{ type: "text", text: "ok" }],
         structuredContent: {
           ...store.getDashboardSnapshot(res.project.id),
+          explicitProject: true,
           importedAssetId: res.assets[0]?.id || "",
           importedAssetIds: res.assets.map((a) => a.id),
           importedCount: res.assets.length,
@@ -22689,6 +22737,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
         content: [{ type: "text", text: "ok" }],
         structuredContent: {
           ...store.getDashboardSnapshot(res.project.id),
+          explicitProject: true,
           importedAssetId: res.assets[0]?.id || "",
           importedAssetIds: res.assets.map((a) => a.id),
           importedCount: res.assets.length
@@ -22729,7 +22778,7 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
         content: [{ type: "text", text: "ok" }],
         structuredContent: {
           annotationResult: res,
-          dashboard: store.getDashboardSnapshot(res.projectId)
+          dashboard: { ...store.getDashboardSnapshot(res.projectId), explicitProject: true }
         }
       };
     }

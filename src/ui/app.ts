@@ -107,6 +107,7 @@ const CREDITS_CHECK_PROMPT =
 const app = new App({ name: 'Flow Studio', version: '1.2.0' }, {});
 
 let state: DashboardState = {};
+const sessionProjectIds = new Set<string>();
 let busy = '';
 let errorMsg = '';
 let infoNotice = '';
@@ -221,9 +222,42 @@ function applyPayload(sc: any): void {
   if (!sc || typeof sc !== 'object') return;
   if (sc.canceled) return;
   const dash = sc.dashboard || sc;
-  if ('activeProject' in dash || 'projects' in dash || 'credits' in dash) {
-    state = { ...state, ...dash };
+  const isExplicit = Boolean(sc.explicitProject || dash.explicitProject);
+  const isScopedRefresh = Boolean(sc.scopedRefresh || dash.scopedRefresh);
+
+  if (isExplicit && dash.activeProject?.id) {
+    sessionProjectIds.add(dash.activeProject.id);
   }
+
+  if (isExplicit || isScopedRefresh) {
+    if ('activeProject' in dash || 'projects' in dash || 'credits' in dash) {
+      state = { ...state, ...dash };
+    }
+    if (Array.isArray(dash.projects)) {
+      const aliveIds = new Set((dash.projects as Array<{ id: string }>).map((p) => p.id));
+      for (const id of Array.from(sessionProjectIds)) {
+        if (!aliveIds.has(id)) sessionProjectIds.delete(id);
+      }
+      state.projects = (dash.projects as NonNullable<DashboardState['projects']>).filter((p) =>
+        sessionProjectIds.has(p.id)
+      );
+      if (state.activeProject && !sessionProjectIds.has(state.activeProject.id)) {
+        state.activeProject = null;
+        state.activeProjectId = null;
+      }
+    }
+  } else {
+    // 切换会话初始打开或仅记录积分时：保持当前会话项目隔离，仅同步账号积分与阶段定义
+    state = {
+      ...state,
+      ...(dash.credits !== undefined ? { credits: dash.credits } : {}),
+      ...(dash.stages !== undefined ? { stages: dash.stages } : {}),
+      ...(sessionProjectIds.size === 0
+        ? { activeProject: null, activeProjectId: null, projects: [], logs: [] }
+        : {}),
+    };
+  }
+
   const assets = state.activeProject?.assets || [];
   if (sc.importedAssetId) {
     selectAssetForStage(sc.importedAssetId);
@@ -750,13 +784,13 @@ async function submitBananaAnnotation(asset: AssetItem | undefined): Promise<voi
 // ---------- UI 片段渲染 ----------
 
 function renderLiveBanner(proj: ProjectData | null | undefined): string {
-  const projects = state.projects || [];
+  const projects = (state.projects || []).filter((p) => sessionProjectIds.has(p.id));
   const selectHtml =
     projects.length > 0
-      ? `<select id="sel-project">${projects
+      ? `<select id="sel-project" title="切换本会话任务">${projects
           .map(
             (p) =>
-              `<option value="${esc(p.id)}" ${p.id === proj?.id ? 'selected' : ''}>${esc(p.title)} (${esc(p.aspectRatio)})</option>`
+              `<option value="${esc(p.id)}" ${p.id === proj?.id ? 'selected' : ''}>${esc(p.title)}</option>`
           )
           .join('')}</select>`
       : '';
@@ -784,22 +818,20 @@ function renderLiveBanner(proj: ProjectData | null | undefined): string {
       <div class="live-top">
         <div class="brand">
           <span class="brand-icon">FS</span>
-          <div>
-            <div class="row">
-              <span class="brand-title">Flow Studio · 导演与审片工作台</span>
-              ${selectHtml}
-            </div>
+          <div class="brand-copy">
+            <div class="brand-title">Flow Studio · 导演与审片工作台</div>
             <div class="muted">${proj ? `通道：${esc(ls?.channel || proj.engine)} · 目标 ${proj.targetDurationSec || 30}s · 先预览确认后再下载` : '支持呼出系统文件多选导入、在线预览审片（确认后再下载）、香蕉 3 选区改图'}</div>
           </div>
         </div>
-        <div class="row">
-          <button class="btn btn-sm btn-primary" id="btn-pick-files" ${busy ? 'disabled' : ''}>
-            ${busy === 'app_pick_local_files' ? '选择中…' : '＋ 选择本地素材 (支持多选)'}
-          </button>
-          <button class="btn btn-sm" id="btn-toggle-manual-import">${showManualImportBar ? '收起路径' : '手填路径'}</button>
-          <button class="btn btn-sm" id="btn-toggle-credits">${esc(credLabel)}</button>
-          <button class="btn btn-sm" id="btn-refresh-state" ${busy ? 'disabled' : ''}>刷新</button>
-        </div>
+        ${selectHtml ? `<div class="live-top-corner">${selectHtml}</div>` : ''}
+      </div>
+      <div class="live-actions-row">
+        <button class="btn btn-sm btn-primary" id="btn-pick-files" ${busy ? 'disabled' : ''}>
+          ${busy === 'app_pick_local_files' ? '选择中…' : '＋ 选择本地素材 (支持多选)'}
+        </button>
+        <button class="btn btn-sm" id="btn-toggle-manual-import">${showManualImportBar ? '收起路径' : '手填路径'}</button>
+        <button class="btn btn-sm" id="btn-toggle-credits">${esc(credLabel)}</button>
+        <button class="btn btn-sm" id="btn-refresh-state" ${busy ? 'disabled' : ''}>刷新</button>
       </div>
 
       ${
@@ -1442,7 +1474,10 @@ function bindEvents(proj: ProjectData | null | undefined): void {
   const activeAsset = (proj?.assets || []).find((a) => a.id === stageAssetId) || proj?.assets?.[0];
 
   document.getElementById('btn-refresh-state')?.addEventListener('click', () => {
-    void callTool('app_get_state', proj ? { projectId: proj.id } : {});
+    void callTool('app_get_state', {
+      ...(proj ? { projectId: proj.id } : {}),
+      allowedProjectIds: Array.from(sessionProjectIds),
+    });
   });
   document.getElementById('btn-toggle-credits')?.addEventListener('click', () => {
     showCreditsPopover = !showCreditsPopover;
@@ -1748,7 +1783,7 @@ app.onhostcontextchanged = (ctx) => {
 async function init(): Promise<void> {
   await app.connect();
   syncHostTheme(app.getHostContext());
-  await callTool('app_get_state', {});
+  await callTool('app_get_state', { allowedProjectIds: Array.from(sessionProjectIds) });
 }
 
 void init();
