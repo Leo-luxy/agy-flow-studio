@@ -21575,6 +21575,70 @@ var StdioServerTransport = class {
 var import_node_fs = require("node:fs");
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
+var MAX_BASE64_IMAGE_BYTES = 25 * 1024 * 1024;
+var BASE64_CONTENT_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+function makeTempSuffix() {
+  return `${process.pid}.${Date.now()}_${Math.random().toString(36).slice(2, 6)}.tmp`;
+}
+function safeUnlink(filePath) {
+  try {
+    (0, import_node_fs.unlinkSync)(filePath);
+  } catch {
+  }
+}
+function atomicWriteFile(targetPath, content) {
+  const tmp = `${targetPath}.${makeTempSuffix()}`;
+  try {
+    (0, import_node_fs.writeFileSync)(tmp, content, "utf-8");
+    (0, import_node_fs.renameSync)(tmp, targetPath);
+  } catch (err) {
+    safeUnlink(tmp);
+    throw err;
+  }
+}
+function stripDataUrl(b64) {
+  return String(b64 ?? "").replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+}
+function decodeValidatedBase64(b64, label = "\u56FE\u50CF\u6570\u636E") {
+  if (typeof b64 !== "string") {
+    return { ok: false, error: `${label}\u5FC5\u987B\u4E3A Base64 \u5B57\u7B26\u4E32` };
+  }
+  const cleaned = stripDataUrl(b64);
+  if (!cleaned) {
+    return { ok: false, error: `${label}\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u4FDD\u5B58` };
+  }
+  if (cleaned.length % 4 !== 0 || !BASE64_CONTENT_RE.test(cleaned)) {
+    return { ok: false, error: `${label}\u4E0D\u662F\u5408\u6CD5\u7684 Base64 \u7F16\u7801` };
+  }
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  const estimatedBytes = Math.floor(cleaned.length * 3 / 4) - padding;
+  if (estimatedBytes <= 0) {
+    return { ok: false, error: `${label}\u89E3\u7801\u540E\u4E3A\u7A7A\u6570\u636E` };
+  }
+  if (estimatedBytes > MAX_BASE64_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: `${label}\u8D85\u8FC7\u6700\u5927\u5141\u8BB8\u4F53\u79EF\uFF08${MAX_BASE64_IMAGE_BYTES / (1024 * 1024)} MB\uFF09`
+    };
+  }
+  const buffer = Buffer.from(cleaned, "base64");
+  if (buffer.length === 0) {
+    return { ok: false, error: `${label}\u89E3\u7801\u540E\u4E3A\u7A7A Buffer` };
+  }
+  if (buffer.length > MAX_BASE64_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: `${label}\u8D85\u8FC7\u6700\u5927\u5141\u8BB8\u4F53\u79EF\uFF08${MAX_BASE64_IMAGE_BYTES / (1024 * 1024)} MB\uFF09`
+    };
+  }
+  return { ok: true, buffer };
+}
+function toFiniteNonNeg(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : void 0;
+}
+function toFinitePos(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
+}
 var FLOW_STAGES = [
   { id: "planning", label: "\u5206\u955C\u7B56\u5212" },
   { id: "keyframe", label: "\u5B9A\u5986\u53C2\u8003" },
@@ -21703,12 +21767,19 @@ var FlowStateStore = class {
           const localTime = loaded.credits?.observedAt ? Date.parse(loaded.credits.observedAt) : 0;
           const sharedTime = snap.observedAt ? Date.parse(snap.observedAt) : 0;
           if (!loaded.credits?.available || sharedTime >= localTime) {
+            const snapRemaining = toFiniteNonNeg(snap.remaining);
+            const localRemaining = toFiniteNonNeg(loaded.credits?.remaining);
+            const snapTotal = toFinitePos(snap.total);
+            const localTotal = toFinitePos(loaded.credits?.total);
+            const snapUsed = toFiniteNonNeg(snap.usedThisCycle);
+            const localUsed = toFiniteNonNeg(loaded.credits?.usedThisCycle);
+            const mergedRemaining = snapRemaining ?? localRemaining ?? null;
             loaded.credits = {
               ...loaded.credits,
-              available: Boolean(snap.available),
-              remaining: snap.remaining ?? loaded.credits.remaining ?? null,
-              total: snap.total ?? loaded.credits.total ?? null,
-              usedThisCycle: snap.usedThisCycle ?? loaded.credits.usedThisCycle ?? 0,
+              available: mergedRemaining !== null,
+              remaining: mergedRemaining,
+              total: snapTotal ?? localTotal ?? null,
+              usedThisCycle: snapUsed ?? localUsed ?? 0,
               resetDate: snap.resetDate ?? loaded.credits.resetDate ?? null,
               observedAt: snap.observedAt ?? loaded.credits.observedAt ?? null,
               source: snap.source ?? loaded.credits.source ?? null,
@@ -21734,9 +21805,7 @@ var FlowStateStore = class {
   }
   save() {
     this.state.lastUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const tmp = `${this.stateFile}.tmp`;
-    (0, import_node_fs.writeFileSync)(tmp, JSON.stringify(this.state, null, 2), "utf-8");
-    (0, import_node_fs.renameSync)(tmp, this.stateFile);
+    atomicWriteFile(this.stateFile, JSON.stringify(this.state, null, 2));
     try {
       this._lastStateMtimeMs = (0, import_node_fs.statSync)(this.stateFile).mtimeMs;
     } catch {
@@ -21751,9 +21820,7 @@ var FlowStateStore = class {
         ...this.state.credits,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      const tmp = `${target}.tmp`;
-      (0, import_node_fs.writeFileSync)(tmp, JSON.stringify(payload, null, 2), "utf-8");
-      (0, import_node_fs.renameSync)(tmp, target);
+      atomicWriteFile(target, JSON.stringify(payload, null, 2));
     } catch {
     }
   }
@@ -21923,12 +21990,15 @@ var FlowStateStore = class {
         return { error: `\u9884\u89C8\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${absPrev}` };
       }
       previewFilePath = absPrev;
-    } else if (input.previewBase64 && String(input.previewBase64).trim()) {
+    } else if (input.previewBase64 !== void 0 && input.previewBase64 !== null && String(input.previewBase64).length > 0) {
+      const decoded = decodeValidatedBase64(input.previewBase64, "\u9884\u89C8\u56FE previewBase64");
+      if (!decoded.ok) {
+        return { error: decoded.error };
+      }
       const prevDir = (0, import_node_path.join)(this.dataDir, "previews");
       (0, import_node_fs.mkdirSync)(prevDir, { recursive: true });
-      const stripDataUrl = (b64) => String(b64 || "").replace(/^data:[^;]+;base64,/, "");
       previewFilePath = (0, import_node_path.join)(prevDir, `prev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`);
-      (0, import_node_fs.writeFileSync)(previewFilePath, Buffer.from(stripDataUrl(input.previewBase64), "base64"));
+      (0, import_node_fs.writeFileSync)(previewFilePath, decoded.buffer);
     }
     if (!absFilePath && !previewFilePath && !input.remoteUrl) {
       return { error: "\u5FC5\u987B\u81F3\u5C11\u63D0\u4F9B filePath\u3001previewPath/previewBase64 \u6216 remoteUrl \u4E4B\u4E00\u3002" };
@@ -22106,28 +22176,48 @@ var FlowStateStore = class {
     regions = [],
     instruction = ""
   }) {
+    const annotatedDecoded = decodeValidatedBase64(annotatedBase64, "\u6807\u6CE8\u56FE annotatedBase64");
+    if (!annotatedDecoded.ok) {
+      return { ok: false, error: annotatedDecoded.error };
+    }
+    let maskBuffer = null;
+    if (maskBase64 !== void 0 && maskBase64 !== null && String(maskBase64).length > 0) {
+      const maskDecoded = decodeValidatedBase64(maskBase64, "\u8499\u7248\u56FE maskBase64");
+      if (!maskDecoded.ok) {
+        return { ok: false, error: maskDecoded.error };
+      }
+      maskBuffer = maskDecoded.buffer;
+    }
+    let frameBuffer = null;
+    if (frameBase64 !== void 0 && frameBase64 !== null && String(frameBase64).length > 0) {
+      const frameDecoded = decodeValidatedBase64(frameBase64, "\u89C6\u9891\u5E27 frameBase64");
+      if (!frameDecoded.ok) {
+        return { ok: false, error: frameDecoded.error };
+      }
+      frameBuffer = frameDecoded.buffer;
+    }
     const proj = this.getActiveProject(projectId);
     const baseDir = proj?.outputDir ? (0, import_node_path.resolve)(proj.outputDir) : this.dataDir;
     const annDir = (0, import_node_path.join)(baseDir, "annotations");
     (0, import_node_fs.mkdirSync)(annDir, { recursive: true });
     const ts = Date.now();
-    const stripDataUrl = (b64) => String(b64 || "").replace(/^data:[^;]+;base64,/, "");
-    const annotatedPath = (0, import_node_path.join)(annDir, `annotated_${ts}.png`);
-    (0, import_node_fs.writeFileSync)(annotatedPath, Buffer.from(stripDataUrl(annotatedBase64), "base64"));
+    const nonce = Math.random().toString(36).slice(2, 6);
+    const annotatedPath = (0, import_node_path.join)(annDir, `annotated_${ts}_${nonce}.png`);
+    (0, import_node_fs.writeFileSync)(annotatedPath, annotatedDecoded.buffer);
     let maskPath = null;
-    if (maskBase64) {
-      maskPath = (0, import_node_path.join)(annDir, `mask_${ts}.png`);
-      (0, import_node_fs.writeFileSync)(maskPath, Buffer.from(stripDataUrl(maskBase64), "base64"));
+    if (maskBuffer) {
+      maskPath = (0, import_node_path.join)(annDir, `mask_${ts}_${nonce}.png`);
+      (0, import_node_fs.writeFileSync)(maskPath, maskBuffer);
     }
     let framePath = null;
-    if (frameBase64) {
-      framePath = (0, import_node_path.join)(annDir, `frame_${ts}.png`);
-      (0, import_node_fs.writeFileSync)(framePath, Buffer.from(stripDataUrl(frameBase64), "base64"));
+    if (frameBuffer) {
+      framePath = (0, import_node_path.join)(annDir, `frame_${ts}_${nonce}.png`);
+      (0, import_node_fs.writeFileSync)(framePath, frameBuffer);
     }
     const asset = assetId ? this.findAssetById(assetId) : null;
     const finalSourcePath = sourcePath || asset?.filePath || asset?.previewFilePath || framePath || "";
     const record2 = {
-      id: `ann_${ts}`,
+      id: `ann_${ts}_${nonce}`,
       projectId: proj?.id || null,
       assetId: assetId || null,
       sourcePath: finalSourcePath,
@@ -22151,12 +22241,19 @@ var FlowStateStore = class {
   }
   recordCredits({ remaining, total, resetDate, delta, note, source = "browser_observed" }) {
     const prev = this.state.credits || {};
-    const nextRemaining = remaining !== void 0 ? remaining : prev.remaining;
-    const nextTotal = total !== void 0 ? total : prev.total;
-    const nextUsed = typeof delta === "number" && delta > 0 ? Number(((prev.usedThisCycle || 0) + delta).toFixed(2)) : prev.usedThisCycle || 0;
-    const entry = delta || note ? {
-      id: `cred_${Date.now()}`,
-      delta: delta ?? null,
+    const validRemaining = toFiniteNonNeg(remaining);
+    const validTotal = toFinitePos(total);
+    const validDelta = toFiniteNonNeg(delta);
+    const prevRemaining = toFiniteNonNeg(prev.remaining) ?? null;
+    const prevTotal = toFinitePos(prev.total) ?? null;
+    const prevUsed = toFiniteNonNeg(prev.usedThisCycle) ?? 0;
+    const nextRemaining = validRemaining !== void 0 ? validRemaining : prevRemaining;
+    const nextTotal = validTotal !== void 0 ? validTotal : prevTotal;
+    const nextUsed = validDelta !== void 0 && validDelta > 0 ? Number((prevUsed + validDelta).toFixed(2)) : prevUsed;
+    const hasEffectiveDelta = validDelta !== void 0 && validDelta > 0;
+    const entry = hasEffectiveDelta || note ? {
+      id: `cred_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      delta: validDelta !== void 0 ? validDelta : null,
       remainingAfter: nextRemaining ?? null,
       note: note || "\u79EF\u5206\u8BB0\u5F55\u66F4\u65B0",
       source,
@@ -22164,9 +22261,9 @@ var FlowStateStore = class {
     } : null;
     const entries = entry ? [entry, ...prev.recentEntries || []].slice(0, 20) : prev.recentEntries || [];
     this.state.credits = {
-      available: nextRemaining !== null && nextRemaining !== void 0,
-      remaining: nextRemaining ?? null,
-      total: nextTotal ?? null,
+      available: nextRemaining !== null,
+      remaining: nextRemaining,
+      total: nextTotal,
       usedThisCycle: nextUsed,
       resetDate: resetDate !== void 0 ? resetDate : prev.resetDate ?? null,
       observedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -22175,7 +22272,9 @@ var FlowStateStore = class {
       recentEntries: entries
     };
     if (entry) {
-      this.addLog(`Flow \u79EF\u5206\u66F4\u65B0\uFF1A\u5269\u4F59 ${nextRemaining ?? "--"}${delta ? ` (\u672C\u6B21 -${delta})` : ""}`);
+      this.addLog(
+        `Flow \u79EF\u5206\u66F4\u65B0\uFF1A\u5269\u4F59 ${nextRemaining ?? "--"}${hasEffectiveDelta ? ` (\u672C\u6B21 -${validDelta})` : ""}`
+      );
     }
     this.save();
     this._writeSharedCreditsSnapshot();
@@ -22696,12 +22795,34 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
       _meta: { ui: { visibility: ["app"] } }
     },
     async ({ assetId, offset = 0, chunkSize = 42e4 }) => {
+      if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0) {
+        return { isError: true, content: [{ type: "text", text: "\u975E\u6CD5\u7684 offset \u53C2\u6570\uFF1A\u5FC5\u987B\u4E3A\u5927\u4E8E\u7B49\u4E8E 0 \u7684\u6574\u6570" }] };
+      }
+      const safeChunkSize = typeof chunkSize === "number" && Number.isInteger(chunkSize) && chunkSize > 0 ? Math.min(chunkSize, 48e4) : 42e4;
       const asset = store.findAssetById(assetId);
-      const targetPath = asset?.filePath && (0, import_node_fs2.existsSync)(asset.filePath) ? asset.filePath : asset?.previewFilePath && (0, import_node_fs2.existsSync)(asset.previewFilePath) ? asset.previewFilePath : "";
-      if (!asset || !targetPath) {
+      if (!asset) {
         return { isError: true, content: [{ type: "text", text: "\u7D20\u6750\u6216\u9884\u89C8\u56FE\u4E0D\u5B58\u5728" }] };
       }
-      const st = (0, import_node_fs2.statSync)(targetPath);
+      const candidates = [asset.filePath, asset.previewFilePath].filter(Boolean);
+      let targetPath = "";
+      let st = null;
+      for (const candidate of candidates) {
+        try {
+          const info = (0, import_node_fs2.statSync)(candidate);
+          if (info.isFile()) {
+            targetPath = candidate;
+            st = info;
+            break;
+          }
+        } catch {
+        }
+      }
+      if (!targetPath || !st) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "\u7D20\u6750\u6216\u9884\u89C8\u56FE\u4E0D\u5B58\u5728\u3001\u5DF2\u88AB\u5220\u9664\u6216\u4E0D\u662F\u6709\u6548\u7684\u666E\u901A\u6587\u4EF6" }]
+        };
+      }
       const totalBytes = st.size;
       if (offset >= totalBytes) {
         return {
@@ -22716,14 +22837,30 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
           }
         };
       }
-      const toRead = Math.min(chunkSize, totalBytes - offset);
+      const toRead = Math.min(safeChunkSize, totalBytes - offset);
       const buf = Buffer.alloc(toRead);
-      const fd = (0, import_node_fs2.openSync)(targetPath, "r");
+      let fd = null;
       let bytesRead = 0;
       try {
+        fd = (0, import_node_fs2.openSync)(targetPath, "r");
         bytesRead = (0, import_node_fs2.readSync)(fd, buf, 0, toRead, offset);
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `\u8BFB\u53D6\u7D20\u6750\u6587\u4EF6\u5931\u8D25\uFF08\u53EF\u80FD\u5DF2\u88AB\u79FB\u52A8\u6216\u5220\u9664\uFF09\uFF1A${err?.message || String(err)}`
+            }
+          ]
+        };
       } finally {
-        (0, import_node_fs2.closeSync)(fd);
+        if (fd !== null) {
+          try {
+            (0, import_node_fs2.closeSync)(fd);
+          } catch {
+          }
+        }
       }
       const slice = buf.subarray(0, bytesRead);
       return {
@@ -22928,6 +23065,12 @@ function createFlowStudioServer(dataDir = resolveDataDir()) {
     },
     async (args) => {
       const res = store.saveAnnotation(args);
+      if (!res || !res.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: res?.error || "\u4FDD\u5B58\u6807\u6CE8\u5931\u8D25" }]
+        };
+      }
       return {
         content: [{ type: "text", text: "ok" }],
         structuredContent: {

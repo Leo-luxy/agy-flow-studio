@@ -525,17 +525,43 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
       _meta: { ui: { visibility: ['app'] } },
     },
     async ({ assetId, offset = 0, chunkSize = 420000 }) => {
+      // offset 与 chunkSize 边界兜底校验（防止非整数或负偏移）
+      if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
+        return { isError: true, content: [{ type: 'text', text: '非法的 offset 参数：必须为大于等于 0 的整数' }] };
+      }
+      const safeChunkSize =
+        typeof chunkSize === 'number' && Number.isInteger(chunkSize) && chunkSize > 0
+          ? Math.min(chunkSize, 480000)
+          : 420000;
+
       const asset = store.findAssetById(assetId);
-      const targetPath =
-        asset?.filePath && existsSync(asset.filePath)
-          ? asset.filePath
-          : asset?.previewFilePath && existsSync(asset.previewFilePath)
-          ? asset.previewFilePath
-          : '';
-      if (!asset || !targetPath) {
+      if (!asset) {
         return { isError: true, content: [{ type: 'text', text: '素材或预览图不存在' }] };
       }
-      const st = statSync(targetPath);
+
+      // 安全探测可读普通文件（防止路径已被删除或指向目录）
+      const candidates = [asset.filePath, asset.previewFilePath].filter(Boolean);
+      let targetPath = '';
+      let st = null;
+      for (const candidate of candidates) {
+        try {
+          const info = statSync(candidate);
+          if (info.isFile()) {
+            targetPath = candidate;
+            st = info;
+            break;
+          }
+        } catch {
+          // 当前候选路径不可用或已被删除，继续尝试下一个
+        }
+      }
+      if (!targetPath || !st) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '素材或预览图不存在、已被删除或不是有效的普通文件' }],
+        };
+      }
+
       const totalBytes = st.size;
       if (offset >= totalBytes) {
         return {
@@ -550,15 +576,34 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
           },
         };
       }
-      const toRead = Math.min(chunkSize, totalBytes - offset);
+
+      const toRead = Math.min(safeChunkSize, totalBytes - offset);
       const buf = Buffer.alloc(toRead);
-      const fd = openSync(targetPath, 'r');
+      let fd = null;
       let bytesRead = 0;
       try {
+        fd = openSync(targetPath, 'r');
         bytesRead = readSync(fd, buf, 0, toRead, offset);
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `读取素材文件失败（可能已被移动或删除）：${err?.message || String(err)}`,
+            },
+          ],
+        };
       } finally {
-        closeSync(fd);
+        if (fd !== null) {
+          try {
+            closeSync(fd);
+          } catch {
+            // 忽略关闭描述符时的异常
+          }
+        }
       }
+
       const slice = buf.subarray(0, bytesRead);
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -783,6 +828,12 @@ export function createFlowStudioServer(dataDir = resolveDataDir()) {
     },
     async (args) => {
       const res = store.saveAnnotation(args);
+      if (!res || !res.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: res?.error || '保存标注失败' }],
+        };
+      }
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: {

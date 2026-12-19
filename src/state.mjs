@@ -5,10 +5,94 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
+
+/** 单张 Base64 图片解码后的最大允许体积（25 MB） */
+export const MAX_BASE64_IMAGE_BYTES = 25 * 1024 * 1024;
+const BASE64_CONTENT_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** 生成进程+时间戳+随机后缀的唯一临时文件名后缀 */
+function makeTempSuffix() {
+  return `${process.pid}.${Date.now()}_${Math.random().toString(36).slice(2, 6)}.tmp`;
+}
+
+/** 静默删除临时文件，避免掩盖原始异常 */
+function safeUnlink(filePath) {
+  try {
+    unlinkSync(filePath);
+  } catch {
+    // 忽略清理失败
+  }
+}
+
+/** 使用唯一临时文件原子写入并在失败时清理残留 .tmp */
+function atomicWriteFile(targetPath, content) {
+  const tmp = `${targetPath}.${makeTempSuffix()}`;
+  try {
+    writeFileSync(tmp, content, 'utf-8');
+    renameSync(tmp, targetPath);
+  } catch (err) {
+    safeUnlink(tmp);
+    throw err;
+  }
+}
+
+/** 去除 Data URL 前缀并清洗空白字符 */
+function stripDataUrl(b64) {
+  return String(b64 ?? '')
+    .replace(/^data:[^;]+;base64,/i, '')
+    .replace(/\s+/g, '');
+}
+
+/** 校验并解码 Base64 图片数据（非空 + 合法字符 + 25 MB 体积上限） */
+function decodeValidatedBase64(b64, label = '图像数据') {
+  if (typeof b64 !== 'string') {
+    return { ok: false, error: `${label}必须为 Base64 字符串` };
+  }
+  const cleaned = stripDataUrl(b64);
+  if (!cleaned) {
+    return { ok: false, error: `${label}为空，无法保存` };
+  }
+  if (cleaned.length % 4 !== 0 || !BASE64_CONTENT_RE.test(cleaned)) {
+    return { ok: false, error: `${label}不是合法的 Base64 编码` };
+  }
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  const estimatedBytes = Math.floor((cleaned.length * 3) / 4) - padding;
+  if (estimatedBytes <= 0) {
+    return { ok: false, error: `${label}解码后为空数据` };
+  }
+  if (estimatedBytes > MAX_BASE64_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: `${label}超过最大允许体积（${MAX_BASE64_IMAGE_BYTES / (1024 * 1024)} MB）`,
+    };
+  }
+  const buffer = Buffer.from(cleaned, 'base64');
+  if (buffer.length === 0) {
+    return { ok: false, error: `${label}解码后为空 Buffer` };
+  }
+  if (buffer.length > MAX_BASE64_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: `${label}超过最大允许体积（${MAX_BASE64_IMAGE_BYTES / (1024 * 1024)} MB）`,
+    };
+  }
+  return { ok: true, buffer };
+}
+
+/** 校验有限非负数值，非法时返回 undefined */
+function toFiniteNonNeg(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** 校验有限正数值（用于 total），非法时返回 undefined */
+function toFinitePos(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
 
 export const FLOW_STAGES = [
   { id: 'planning', label: '分镜策划' },
@@ -149,12 +233,19 @@ export class FlowStateStore {
           const localTime = loaded.credits?.observedAt ? Date.parse(loaded.credits.observedAt) : 0;
           const sharedTime = snap.observedAt ? Date.parse(snap.observedAt) : 0;
           if (!loaded.credits?.available || sharedTime >= localTime) {
+            const snapRemaining = toFiniteNonNeg(snap.remaining);
+            const localRemaining = toFiniteNonNeg(loaded.credits?.remaining);
+            const snapTotal = toFinitePos(snap.total);
+            const localTotal = toFinitePos(loaded.credits?.total);
+            const snapUsed = toFiniteNonNeg(snap.usedThisCycle);
+            const localUsed = toFiniteNonNeg(loaded.credits?.usedThisCycle);
+            const mergedRemaining = snapRemaining ?? localRemaining ?? null;
             loaded.credits = {
               ...loaded.credits,
-              available: Boolean(snap.available),
-              remaining: snap.remaining ?? loaded.credits.remaining ?? null,
-              total: snap.total ?? loaded.credits.total ?? null,
-              usedThisCycle: snap.usedThisCycle ?? loaded.credits.usedThisCycle ?? 0,
+              available: mergedRemaining !== null,
+              remaining: mergedRemaining,
+              total: snapTotal ?? localTotal ?? null,
+              usedThisCycle: snapUsed ?? localUsed ?? 0,
               resetDate: snap.resetDate ?? loaded.credits.resetDate ?? null,
               observedAt: snap.observedAt ?? loaded.credits.observedAt ?? null,
               source: snap.source ?? loaded.credits.source ?? null,
@@ -186,9 +277,7 @@ export class FlowStateStore {
 
   save() {
     this.state.lastUpdatedAt = new Date().toISOString();
-    const tmp = `${this.stateFile}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf-8');
-    renameSync(tmp, this.stateFile);
+    atomicWriteFile(this.stateFile, JSON.stringify(this.state, null, 2));
     try {
       this._lastStateMtimeMs = statSync(this.stateFile).mtimeMs;
     } catch {
@@ -205,9 +294,7 @@ export class FlowStateStore {
         ...this.state.credits,
         updatedAt: new Date().toISOString(),
       };
-      const tmp = `${target}.tmp`;
-      writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
-      renameSync(tmp, target);
+      atomicWriteFile(target, JSON.stringify(payload, null, 2));
     } catch {
       // 共享路径写入失败不应阻塞导演看板主流程
     }
@@ -404,12 +491,15 @@ export class FlowStateStore {
         return { error: `预览文件不存在：${absPrev}` };
       }
       previewFilePath = absPrev;
-    } else if (input.previewBase64 && String(input.previewBase64).trim()) {
+    } else if (input.previewBase64 !== undefined && input.previewBase64 !== null && String(input.previewBase64).length > 0) {
+      const decoded = decodeValidatedBase64(input.previewBase64, '预览图 previewBase64');
+      if (!decoded.ok) {
+        return { error: decoded.error };
+      }
       const prevDir = join(this.dataDir, 'previews');
       mkdirSync(prevDir, { recursive: true });
-      const stripDataUrl = (b64) => String(b64 || '').replace(/^data:[^;]+;base64,/, '');
       previewFilePath = join(prevDir, `prev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`);
-      writeFileSync(previewFilePath, Buffer.from(stripDataUrl(input.previewBase64), 'base64'));
+      writeFileSync(previewFilePath, decoded.buffer);
     }
 
     if (!absFilePath && !previewFilePath && !input.remoteUrl) {
@@ -618,34 +708,58 @@ export class FlowStateStore {
     regions = [],
     instruction = '',
   }) {
+    // 落盘前统一完成所有 Base64 的非空、合法性与 25 MB 体积上限校验
+    const annotatedDecoded = decodeValidatedBase64(annotatedBase64, '标注图 annotatedBase64');
+    if (!annotatedDecoded.ok) {
+      return { ok: false, error: annotatedDecoded.error };
+    }
+
+    let maskBuffer = null;
+    if (maskBase64 !== undefined && maskBase64 !== null && String(maskBase64).length > 0) {
+      const maskDecoded = decodeValidatedBase64(maskBase64, '蒙版图 maskBase64');
+      if (!maskDecoded.ok) {
+        return { ok: false, error: maskDecoded.error };
+      }
+      maskBuffer = maskDecoded.buffer;
+    }
+
+    let frameBuffer = null;
+    if (frameBase64 !== undefined && frameBase64 !== null && String(frameBase64).length > 0) {
+      const frameDecoded = decodeValidatedBase64(frameBase64, '视频帧 frameBase64');
+      if (!frameDecoded.ok) {
+        return { ok: false, error: frameDecoded.error };
+      }
+      frameBuffer = frameDecoded.buffer;
+    }
+
     const proj = this.getActiveProject(projectId);
     const baseDir = proj?.outputDir ? resolve(proj.outputDir) : this.dataDir;
     const annDir = join(baseDir, 'annotations');
     mkdirSync(annDir, { recursive: true });
 
     const ts = Date.now();
-    const stripDataUrl = (b64) => String(b64 || '').replace(/^data:[^;]+;base64,/, '');
+    const nonce = Math.random().toString(36).slice(2, 6);
 
-    const annotatedPath = join(annDir, `annotated_${ts}.png`);
-    writeFileSync(annotatedPath, Buffer.from(stripDataUrl(annotatedBase64), 'base64'));
+    const annotatedPath = join(annDir, `annotated_${ts}_${nonce}.png`);
+    writeFileSync(annotatedPath, annotatedDecoded.buffer);
 
     let maskPath = null;
-    if (maskBase64) {
-      maskPath = join(annDir, `mask_${ts}.png`);
-      writeFileSync(maskPath, Buffer.from(stripDataUrl(maskBase64), 'base64'));
+    if (maskBuffer) {
+      maskPath = join(annDir, `mask_${ts}_${nonce}.png`);
+      writeFileSync(maskPath, maskBuffer);
     }
 
     let framePath = null;
-    if (frameBase64) {
-      framePath = join(annDir, `frame_${ts}.png`);
-      writeFileSync(framePath, Buffer.from(stripDataUrl(frameBase64), 'base64'));
+    if (frameBuffer) {
+      framePath = join(annDir, `frame_${ts}_${nonce}.png`);
+      writeFileSync(framePath, frameBuffer);
     }
 
     const asset = assetId ? this.findAssetById(assetId) : null;
     const finalSourcePath = sourcePath || asset?.filePath || asset?.previewFilePath || framePath || '';
 
     const record = {
-      id: `ann_${ts}`,
+      id: `ann_${ts}_${nonce}`,
       projectId: proj?.id || null,
       assetId: assetId || null,
       sourcePath: finalSourcePath,
@@ -671,18 +785,27 @@ export class FlowStateStore {
 
   recordCredits({ remaining, total, resetDate, delta, note, source = 'browser_observed' }) {
     const prev = this.state.credits || {};
-    const nextRemaining = remaining !== undefined ? remaining : prev.remaining;
-    const nextTotal = total !== undefined ? total : prev.total;
-    const nextUsed =
-      typeof delta === 'number' && delta > 0
-        ? Number(((prev.usedThisCycle || 0) + delta).toFixed(2))
-        : prev.usedThisCycle || 0;
+    const validRemaining = toFiniteNonNeg(remaining);
+    const validTotal = toFinitePos(total);
+    const validDelta = toFiniteNonNeg(delta);
 
+    const prevRemaining = toFiniteNonNeg(prev.remaining) ?? null;
+    const prevTotal = toFinitePos(prev.total) ?? null;
+    const prevUsed = toFiniteNonNeg(prev.usedThisCycle) ?? 0;
+
+    const nextRemaining = validRemaining !== undefined ? validRemaining : prevRemaining;
+    const nextTotal = validTotal !== undefined ? validTotal : prevTotal;
+    const nextUsed =
+      validDelta !== undefined && validDelta > 0
+        ? Number((prevUsed + validDelta).toFixed(2))
+        : prevUsed;
+
+    const hasEffectiveDelta = validDelta !== undefined && validDelta > 0;
     const entry =
-      delta || note
+      hasEffectiveDelta || note
         ? {
-            id: `cred_${Date.now()}`,
-            delta: delta ?? null,
+            id: `cred_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            delta: validDelta !== undefined ? validDelta : null,
             remainingAfter: nextRemaining ?? null,
             note: note || '积分记录更新',
             source,
@@ -695,9 +818,9 @@ export class FlowStateStore {
       : prev.recentEntries || [];
 
     this.state.credits = {
-      available: nextRemaining !== null && nextRemaining !== undefined,
-      remaining: nextRemaining ?? null,
-      total: nextTotal ?? null,
+      available: nextRemaining !== null,
+      remaining: nextRemaining,
+      total: nextTotal,
       usedThisCycle: nextUsed,
       resetDate: resetDate !== undefined ? resetDate : prev.resetDate ?? null,
       observedAt: new Date().toISOString(),
@@ -707,7 +830,9 @@ export class FlowStateStore {
     };
 
     if (entry) {
-      this.addLog(`Flow 积分更新：剩余 ${nextRemaining ?? '--'}${delta ? ` (本次 -${delta})` : ''}`);
+      this.addLog(
+        `Flow 积分更新：剩余 ${nextRemaining ?? '--'}${hasEffectiveDelta ? ` (本次 -${validDelta})` : ''}`
+      );
     }
     this.save();
     this._writeSharedCreditsSnapshot();

@@ -142,6 +142,40 @@ const loadedMediaUrls = new Map<string, { url: string; mimeType: string; loading
 const preloadQueue: AssetItem[] = [];
 let preloadRunning = 0;
 
+/** 安全更新舞台截帧 URL，若原值为 Blob URL 则先释放 */
+function setStageFrameUrl(nextUrl: string): void {
+  if (stageFrameUrl && stageFrameUrl !== nextUrl && stageFrameUrl.startsWith('blob:')) {
+    URL.revokeObjectURL(stageFrameUrl);
+  }
+  stageFrameUrl = nextUrl;
+}
+
+/** 释放指定资产缓存的 Blob URL 并移出待加载队列 */
+function revokeMediaUrl(assetId: string): void {
+  const entry = loadedMediaUrls.get(assetId);
+  if (entry?.url && entry.url.startsWith('blob:')) {
+    URL.revokeObjectURL(entry.url);
+  }
+  loadedMediaUrls.delete(assetId);
+  for (let i = preloadQueue.length - 1; i >= 0; i -= 1) {
+    if (preloadQueue[i].id === assetId) preloadQueue.splice(i, 1);
+  }
+}
+
+/** 释放当前项目已不再引用的全部旧 Blob URL */
+function revokeUnusedMediaUrls(activeAssetIds?: Set<string>): void {
+  const keepIds =
+    activeAssetIds || new Set((state.activeProject?.assets || []).map((a) => a.id));
+  for (const assetId of Array.from(loadedMediaUrls.keys())) {
+    if (!keepIds.has(assetId)) {
+      revokeMediaUrl(assetId);
+    }
+  }
+  for (let i = preloadQueue.length - 1; i >= 0; i -= 1) {
+    if (!keepIds.has(preloadQueue[i].id)) preloadQueue.splice(i, 1);
+  }
+}
+
 function esc(v: unknown): string {
   return String(v ?? '')
     .replace(/&/g, '&amp;')
@@ -243,7 +277,8 @@ function applyPayload(sc: any): void {
         logs: [],
       };
       stageAssetId = '';
-      stageFrameUrl = '';
+      setStageFrameUrl('');
+      revokeUnusedMediaUrls(new Set());
       regions = [];
     } else {
       hasOpenedProjectInView = Boolean(dash.activeProject);
@@ -265,6 +300,7 @@ function applyPayload(sc: any): void {
   }
 
   const assets = state.activeProject?.assets || [];
+  revokeUnusedMediaUrls(new Set(assets.map((a) => a.id)));
   if (sc.importedAssetId) {
     selectAssetForStage(sc.importedAssetId);
     if (typeof sc.importedCount === 'number' && sc.importedCount > 0) {
@@ -274,6 +310,7 @@ function applyPayload(sc: any): void {
     const preferred = assets.find((a) => a.assetType === 'final') || assets[0];
     if (preferred) stageAssetId = preferred.id;
   } else if (stageAssetId && !assets.some((a) => a.id === stageAssetId)) {
+    setStageFrameUrl('');
     stageAssetId = assets[0]?.id || '';
   }
 
@@ -288,7 +325,7 @@ function applyPayload(sc: any): void {
 function selectAssetForStage(assetId: string): void {
   if (stageAssetId !== assetId) {
     stageAssetId = assetId;
-    stageFrameUrl = '';
+    setStageFrameUrl('');
     compareMode = false;
     regions = [];
     fallbackCopyPrompt = '';
@@ -354,9 +391,20 @@ async function loadAssetPreview(asset: AssetItem): Promise<void> {
     const mime = asset.previewFilePath && !asset.filePath ? 'image/png' : asset.mimeType || 'application/octet-stream';
     const blob = new Blob(chunks, { type: mime });
     const url = URL.createObjectURL(blob);
+    // 若读取期间已切换项目或该资产已失效，立即回收新生成的 Blob URL
+    const stillActive = (state.activeProject?.assets || []).some((a) => a.id === asset.id);
+    if (!stillActive) {
+      URL.revokeObjectURL(url);
+      revokeMediaUrl(asset.id);
+      return;
+    }
+    const prev = loadedMediaUrls.get(asset.id);
+    if (prev?.url && prev.url !== url && prev.url.startsWith('blob:')) {
+      URL.revokeObjectURL(prev.url);
+    }
     loadedMediaUrls.set(asset.id, { url, mimeType: mime, loading: false });
   } catch (err: any) {
-    loadedMediaUrls.delete(asset.id);
+    revokeMediaUrl(asset.id);
     errorMsg = String(err?.message || err);
   }
   render();
@@ -675,7 +723,7 @@ function captureVideoFrame(): void {
   const ctx = c.getContext('2d');
   if (!ctx) return;
   ctx.drawImage(video, 0, 0, c.width, c.height);
-  stageFrameUrl = c.toDataURL('image/png');
+  setStageFrameUrl(c.toDataURL('image/png'));
   drawTool = 'box';
   regions = [];
   infoNotice = '已截取当前视频帧，可直接点选/框选/涂抹区域发给 Agent 局部改图。';
@@ -1566,10 +1614,11 @@ function bindEvents(proj: ProjectData | null | undefined): void {
   document.getElementById('sel-project')?.addEventListener('change', (e) => {
     const pid = (e.target as HTMLSelectElement).value;
     stageAssetId = '';
-    stageFrameUrl = '';
+    setStageFrameUrl('');
     regions = [];
     if (!pid) {
       hasOpenedProjectInView = false;
+      revokeUnusedMediaUrls(new Set());
       state = {
         ...state,
         activeProject: null,
@@ -1649,7 +1698,7 @@ function bindEvents(proj: ProjectData | null | undefined): void {
 
   document.getElementById('btn-capture-frame')?.addEventListener('click', captureVideoFrame);
   document.getElementById('btn-exit-frame')?.addEventListener('click', () => {
-    stageFrameUrl = '';
+    setStageFrameUrl('');
     regions = [];
     drawTool = 'view';
     render();
